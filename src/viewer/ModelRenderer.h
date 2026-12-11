@@ -42,6 +42,11 @@ struct GpuMeshPart {
     GLsizei indexCount = 0;
     GLuint texture = 0;           // diffuse texture (0 = untextured)
     GLuint normalMap = 0;         // normal map texture (0 = none)
+    // Provenance of the bound textures, for the material inspection UI.
+    std::string texName;          // resolved asset key of the diffuse texture
+    std::string normalName;       // resolved asset key of the normal map
+    int32_t texW = 0, texH = 0;   // diffuse dimensions (0 = none)
+    int32_t texFormat = -1;       // SurfaceFormat value (-1 = none)
     Vec4 diffuseColor{1, 1, 1, 1};
     bool useVertexColor = false;
     bool hasNormal = false;

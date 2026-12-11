@@ -165,6 +165,18 @@ void rebuildGpuModel() {
         // The shadow frustum is fitted from the *current pose*, which only
         // exists after the first skin update — defer to the render loop.
         gState.shadowFitPending = true;
+        if (std::getenv("CMZ_MAT_DEBUG")) {
+            for (size_t i = 0; i < gState.gpuModel.parts.size(); i++) {
+                const cmz::GpuMeshPart& gp = gState.gpuModel.parts[i];
+                std::fprintf(stderr,
+                             "[mat-dbg] part %zu: tex=%s %dx%d fmt=%d normal=%s "
+                             "metal=%.2f rough=%.2f specStr=%.2f bump=%.2f\n",
+                             i, gp.texName.empty() ? "-" : gp.texName.c_str(), gp.texW, gp.texH,
+                             gp.texFormat, gp.normalName.empty() ? "-" : gp.normalName.c_str(),
+                             gp.mat.metallic, gp.mat.roughness, gp.mat.specularStrength,
+                             gp.mat.bumpScale);
+            }
+        }
     }
 }
 
@@ -482,10 +494,92 @@ void drawAnimationPanel() {
     ImGui::End();
 }
 
+// Short display name for a SurfaceFormat enum value.
+const char* surfaceFormatName(int32_t f) {
+    switch (f) {
+        case 0: return "Color";
+        case 1: return "Bgr565";
+        case 2: return "Bgra5551";
+        case 3: return "Bgra4444";
+        case 4: return "DXT1";
+        case 5: return "DXT3";
+        case 6: return "DXT5";
+        case 7: return "NormalizedByte2";
+        case 8: return "NormalizedByte4";
+        case 9: return "Rgba1010102";
+        case 10: return "Rg32";
+        case 11: return "Rgba64";
+        case 12: return "Alpha8";
+        case 13: return "Single";
+        case 14: return "Vector2";
+        case 15: return "Vector4";
+        case 16: return "HalfSingle";
+        case 17: return "HalfVector2";
+        case 18: return "HalfVector4";
+        case 20: return "Bgr32";
+        case 21: return "Bgra32";
+        case 30: return "ColorSRgb";
+        case 31: return "Bgr32SRgb";
+        case 32: return "Bgra32SRgb";
+        case 33: return "DXT1sRGB";
+        case 34: return "DXT3sRGB";
+        case 35: return "DXT5sRGB";
+        default: return "?";
+    }
+}
+
+// Filename part of a resolved texture asset key.
+std::string textureBaseName(const std::string& key) {
+    std::error_code ec;
+    return fs::path(key).filename().string();
+}
+
 void drawRenderingPanel() {
     ImGui::Begin("Rendering");
 
-    // Skybox selection (original TextureCube assets from Content/Textures/Skys).
+    // --- Shading mode ---
+    ImGui::Checkbox("PBR shading", &gState.render.pbr);
+    if (gState.render.pbr)
+        ImGui::Checkbox("Normal-map debug view", &gState.render.normalMapViz);
+    else
+        gState.render.normalMapViz = false;
+
+    // --- Directional light ---
+    ImGui::Separator();
+    ImGui::Text("Light");
+    {
+        cmz::Vec3& ld = gState.render.lightDir;
+        if (ImGui::DragFloat3("Direction", &ld.x, 0.01f, -1.0f, 1.0f)) {
+            // Keep the direction normalized and refit the shadow frustum.
+            float len = std::sqrt(ld.x * ld.x + ld.y * ld.y + ld.z * ld.z);
+            if (len > 1e-6f) { ld.x /= len; ld.y /= len; ld.z /= len; }
+            gState.shadowFitPending = true;
+        }
+        ImGui::ColorEdit3("Color", &gState.render.lightColor.x);
+        ImGui::SliderFloat("Intensity", &gState.render.lightIntensity, 0.0f, 8.0f, "%.2f");
+    }
+
+    // --- Ambient ---
+    ImGui::Separator();
+    ImGui::Text("Ambient");
+    ImGui::ColorEdit3("Color", &gState.render.ambientColor.x);
+    ImGui::SliderFloat("Intensity", &gState.render.ambientIntensity, 0.0f, 2.0f, "%.2f");
+
+    // --- Shadows ---
+    ImGui::Separator();
+    {
+        bool sh = gState.shadows.enabled();
+        if (ImGui::Checkbox("Shadows", &sh)) gState.shadows.setEnabled(sh);
+        if (gState.shadows.enabled()) {
+            int res = gState.shadows.resolution();
+            if (ImGui::SliderInt("Shadow res", &res, 256, 4096, "%d"))
+                gState.shadows.setResolution(res);
+        }
+        ImGui::TextDisabled("PCF-filtered depth map, fitted to the model");
+    }
+
+    // --- Skybox ---
+    ImGui::Separator();
     if (gState.skybox.names().empty()) {
         ImGui::TextDisabled("No skybox assets found.");
     } else {
@@ -505,16 +599,35 @@ void drawRenderingPanel() {
         }
     }
 
-    // Shadow mapping (directional light, PCF-filtered depth map).
-    {
-        bool sh = gState.shadows.enabled();
-        if (ImGui::Checkbox("Shadows", &sh)) gState.shadows.setEnabled(sh);
-        if (gState.shadows.enabled()) {
-            int res = gState.shadows.resolution();
-            if (ImGui::SliderInt("Shadow res", &res, 256, 4096, "%d"))
-                gState.shadows.setResolution(res);
+    // --- Material / texture inspection ---
+    if (!gState.gpuModel.parts.empty()) {
+        ImGui::Separator();
+        if (ImGui::TreeNode("Materials")) {
+            for (size_t i = 0; i < gState.gpuModel.parts.size(); i++) {
+                const cmz::GpuMeshPart& gp = gState.gpuModel.parts[i];
+                char label[64];
+                std::snprintf(label, sizeof(label), "Part %zu (mesh %d)", i, gp.meshIndex);
+                if (!ImGui::TreeNode(label)) continue;
+                if (!gp.texName.empty()) {
+                    ImGui::Text("Diffuse: %s", textureBaseName(gp.texName).c_str());
+                    ImGui::Text("  %dx%d, %s", gp.texW, gp.texH,
+                                surfaceFormatName(gp.texFormat));
+                } else {
+                    ImGui::TextDisabled("Diffuse: none (vertex color / tint only)");
+                }
+                if (!gp.normalName.empty())
+                    ImGui::Text("Normal: %s", textureBaseName(gp.normalName).c_str());
+                ImGui::Text("Metallic %.2f   Roughness %.2f", gp.mat.metallic, gp.mat.roughness);
+                ImGui::Text("SpecStr %.2f   Bump %.2f", gp.mat.specularStrength,
+                            gp.mat.bumpScale);
+                ImGui::Text("Emissive (%.2f, %.2f, %.2f)", gp.mat.emissive.x, gp.mat.emissive.y,
+                            gp.mat.emissive.z);
+                ImGui::Text("Tint (%.2f, %.2f, %.2f) a=%.2f", gp.diffuseColor.x,
+                            gp.diffuseColor.y, gp.diffuseColor.z, gp.diffuseColor.w);
+                ImGui::TreePop();
+            }
+            ImGui::TreePop();
         }
-        ImGui::TextDisabled("PCF-filtered depth map, fitted to the model");
     }
 
     ImGui::End();

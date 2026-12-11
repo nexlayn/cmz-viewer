@@ -381,7 +381,8 @@ void ModelRenderer::build(GpuModel& out, const ParsedAsset& asset,
         if (const auto* e = std::get_if<std::shared_ptr<SkinnedEffectMaterial>>(&sr.value)) return e->get();
         return nullptr;
     };
-    auto loadTextureRef = [&](const std::string& ref) -> GLuint {
+    auto loadTextureRef = [&](const std::string& ref, GpuMeshPart* meta = nullptr,
+                              bool isNormal = false) -> GLuint {
         std::string key = resolveRefKey(asset.assetName, ref);
         auto it = textureIndex.find(key);
         if (it == textureIndex.end() || !it->second) {
@@ -392,6 +393,16 @@ void ModelRenderer::build(GpuModel& out, const ParsedAsset& asset,
         if (!t)
             std::fprintf(stderr, "[renderer] texture upload failed: %s (fmt %d)\n",
                          key.c_str(), (int)it->second->format);
+        if (meta && t) {
+            if (isNormal) {
+                meta->normalName = key;
+            } else {
+                meta->texName = key;
+                meta->texW = it->second->width;
+                meta->texH = it->second->height;
+                meta->texFormat = (int)it->second->format;
+            }
+        }
         return t;
     };
 
@@ -533,9 +544,9 @@ void ModelRenderer::build(GpuModel& out, const ParsedAsset& asset,
                 for (const EffectParameterBinding& b : eff->parameters) {
                     if (b.externalTexture) {
                         if (b.name == "DiffuseTexture") {
-                            gp.texture = loadTextureRef(*b.externalTexture);
+                            gp.texture = loadTextureRef(*b.externalTexture, &gp);
                         } else if (b.name == "NormalTexture") {
-                            gp.normalMap = loadTextureRef(*b.externalTexture);
+                            gp.normalMap = loadTextureRef(*b.externalTexture, &gp, true);
                         }
                         // "MaterialTexture" (SWAT_S_0) and "ReflectionTexture"
                         // exist in some assets but their exact semantics are not
@@ -568,7 +579,7 @@ void ModelRenderer::build(GpuModel& out, const ParsedAsset& asset,
                 // Classic build: part material is a BasicEffect with an
                 // external texture reference and a tint.
                 if (!be->externalTexture.empty())
-                    gp.texture = loadTextureRef(be->externalTexture);
+                    gp.texture = loadTextureRef(be->externalTexture, &gp);
                 gp.diffuseColor.x = be->diffuseColor.x;
                 gp.diffuseColor.y = be->diffuseColor.y;
                 gp.diffuseColor.z = be->diffuseColor.z;
@@ -582,7 +593,7 @@ void ModelRenderer::build(GpuModel& out, const ParsedAsset& asset,
                 // partially overwrites; use colorC as the tint when present,
                 // else colorA, else white (textures carry the actual color).
                 if (!se->textureName.empty())
-                    gp.texture = loadTextureRef(se->textureName);
+                    gp.texture = loadTextureRef(se->textureName, &gp);
                 auto nonBlack = [](const Vec3& c) {
                     return c.x != 0.0f || c.y != 0.0f || c.z != 0.0f;
                 };

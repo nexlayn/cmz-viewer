@@ -305,9 +305,24 @@ void main() {
 static ImGuiID gDockLeft = 0;     // Inspector
 static ImGuiID gDockRight = 0;    // Rendering / Animation / Display (tabs)
 static ImGuiID gDockBottom = 0;   // Asset Browser
+static ImGuiID gDockCenter = 0;   // Viewport (passthrough node, never drawn)
+
+// Set right after a layout reset: for the next couple of frames the panels
+// rebind their dock nodes with ImGuiCond_Always so they follow the freshly
+// rebuilt node IDs instead of staying where the old layout left them.
+static int gForceRedockFrames = 0;
+static bool gResetLayoutRequested = false;
+
+// Bind the current window to a dock node (see above rebind semantics).
+static void dockBind(ImGuiID id) {
+    if (id == 0) return;
+    ImGui::SetNextWindowDockID(id,
+                               gForceRedockFrames > 0 ? ImGuiCond_Always
+                                                      : ImGuiCond_Once);
+}
 
 void drawBrowserPanel() {
-    if (gDockBottom) ImGui::SetNextWindowDockID(gDockBottom, ImGuiCond_Once);
+    dockBind(gDockBottom);
     ImGui::Begin("Asset Browser");
 
     // Location field (fixed buffer; browseDir is the authoritative state)
@@ -384,7 +399,7 @@ void drawBrowserPanel() {
 }
 
 void drawStatsPanel() {
-    if (gDockLeft) ImGui::SetNextWindowDockID(gDockLeft, ImGuiCond_Once);
+    dockBind(gDockLeft);
     ImGui::Begin("Inspector");
     if (gState.assetPath.empty()) {
         ImGui::TextDisabled("No asset loaded. Double-click a .xnb file.");
@@ -451,7 +466,7 @@ void drawStatsPanel() {
 }
 
 void drawOptionsPanel() {
-    if (gDockRight) ImGui::SetNextWindowDockID(gDockRight, ImGuiCond_Once);
+    dockBind(gDockRight);
     ImGui::Begin("Display");
     ImGui::Checkbox("Grid", &gState.showGrid);
     ImGui::Checkbox("Axes", &gState.showAxes);
@@ -460,12 +475,16 @@ void drawOptionsPanel() {
         glfwSwapInterval(gState.vsync ? 1 : 0);
     ImGui::Separator();
     ImGui::Text("FPS: %.0f  (%.2f ms/frame)", gState.fps, gState.frameMs);
+    ImGui::Separator();
+    if (ImGui::Button("Reset Layout")) gResetLayoutRequested = true;
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Snap all panels back to the default docked layout");
     ImGui::End();
 }
 
 void drawAnimationPanel() {
     if (!gState.animator.valid()) return;
-    if (gDockRight) ImGui::SetNextWindowDockID(gDockRight, ImGuiCond_Once);
+    dockBind(gDockRight);
     ImGui::Begin("Animation");
     if (!gState.animator.clips().empty()) {
         // Clip selector.
@@ -545,7 +564,7 @@ std::string textureBaseName(const std::string& key) {
 }
 
 void drawRenderingPanel() {
-    if (gDockRight) ImGui::SetNextWindowDockID(gDockRight, ImGuiCond_Once);
+    dockBind(gDockRight);
     ImGui::Begin("Rendering");
 
     // --- Shading mode ---
@@ -649,37 +668,107 @@ void drawRenderingPanel() {
 //   - right:  Rendering, Animation, Display (tabbed; splittable by the user)
 //   - bottom: Asset Browser (project explorer, full width)
 //   - center: 3D viewport (passthrough node, nothing docked into it)
+// Diagnostic dump of the dock layout (CMZ_UI_DEBUG / CMZ_UI_LIVE_DEBUG).
+void dumpUILayout() {
+    ImGuiViewport* dvp = ImGui::GetMainViewport();
+    std::fprintf(stderr, "[ui-dbg] frame=%d viewport %.0fx%.0f workpos=(%.0f,%.0f)\n",
+                 ImGui::GetFrameCount(),
+                 dvp->Size.x, dvp->Size.y, dvp->WorkPos.x, dvp->WorkPos.y);
+    struct { const char* name; ImGuiID id; } nodes[] = {
+        {"left", gDockLeft}, {"right", gDockRight}, {"bottom", gDockBottom},
+        {"center", gDockCenter}};
+    for (auto& nd : nodes) {
+        if (ImGuiDockNode* n = ImGui::DockBuilderGetNode(nd.id))
+            std::fprintf(stderr, "[ui-dbg] node %-6s pos=(%.0f,%.0f) size=(%.0f,%.0f)\n",
+                         nd.name, n->Pos.x, n->Pos.y, n->Size.x, n->Size.y);
+    }
+    const char* names[] = {"Inspector", "Asset Browser", "Display",
+                           "Animation", "Rendering"};
+    for (const char* n : names) {
+        if (ImGuiWindow* w = ImGui::FindWindowByName(n))
+            std::fprintf(stderr, "[ui-dbg] %-13s pos=(%.0f,%.0f) size=(%.0f,%.0f) "
+                                 "docked=%u\n",
+                         n, w->Pos.x, w->Pos.y, w->Size.x, w->Size.y, w->DockId);
+    }
+}
+
+// Build the engine-style dock layout: bottom strip full width, inspector
+// left, tool panels right, central passthrough node for the 3D viewport.
+static void buildDockLayout(ImGuiID dockspace, ImGuiViewport* vp) {
+    ImGui::DockBuilderRemoveNode(dockspace);
+    ImGui::DockBuilderAddNode(dockspace,
+                              ImGuiDockNodeFlags_DockSpace |
+                                  ImGuiDockNodeFlags_PassthruCentralNode);
+    ImGui::DockBuilderSetNodePos(dockspace, vp->WorkPos);
+    ImGui::DockBuilderSetNodeSize(dockspace, vp->WorkSize);
+
+    ImGuiID rest;
+    // Bottom strip first: the explorer spans the full width, then the
+    // remaining area splits into the inspector (left) and tool panels
+    // (right), leaving a passthrough central node for the viewport.
+    ImGui::DockBuilderSplitNode(dockspace, ImGuiDir_Down, 0.28f, &gDockBottom, &rest);
+    ImGuiID left, rest2;
+    ImGui::DockBuilderSplitNode(rest, ImGuiDir_Left, 0.20f, &left, &rest2);
+    ImGuiID right, center;
+    ImGui::DockBuilderSplitNode(rest2, ImGuiDir_Right, 0.26f, &right, &center);
+    gDockLeft = left;
+    gDockRight = right;
+    gDockCenter = center;
+    ImGui::DockBuilderFinish(dockspace);
+}
+
 void drawUI(const float mvp[16]) {
     ImGuiViewport* vp = ImGui::GetMainViewport();
     ImGuiID dockspace = ImGui::GetID("MainDockSpace");
 
+    // Build the layout once the window has reached a sensible size and that
+    // size has held steady for a frame. The window manager may resize the
+    // window during startup; building from a transient size leaves the
+    // splits distorted. A fallback timer guarantees the layout appears even
+    // if the size keeps changing.
     static bool layoutBuilt = false;
-    if (!layoutBuilt) {
-        layoutBuilt = true;
-        ImGui::DockBuilderRemoveNode(dockspace);
-        ImGui::DockBuilderAddNode(dockspace,
-                                  ImGuiDockNodeFlags_DockSpace |
-                                      ImGuiDockNodeFlags_PassthruCentralNode);
-        ImGui::DockBuilderSetNodePos(dockspace, vp->WorkPos);
-        ImGui::DockBuilderSetNodeSize(dockspace, vp->WorkSize);
+    static ImVec2 lastVpSize(-1.0f, -1.0f);
+    static int startupFrames = 0;
+    startupFrames++;
 
-        ImGuiID rest;
-        // Bottom strip first: the explorer spans the full width, then the
-        // remaining area splits into the inspector (left) and tool panels
-        // (right), leaving a passthrough central node for the viewport.
-        ImGui::DockBuilderSplitNode(dockspace, ImGuiDir_Down, 0.28f, &gDockBottom, &rest);
-        ImGuiID left, rest2;
-        ImGui::DockBuilderSplitNode(rest, ImGuiDir_Left, 0.20f, &left, &rest2);
-        ImGuiID right, center;
-        ImGui::DockBuilderSplitNode(rest2, ImGuiDir_Right, 0.26f, &right, &center);
-        (void)center;  // passthrough: the 3D viewport shows through
-        gDockLeft = left;
-        gDockRight = right;
-        ImGui::DockBuilderFinish(dockspace);
+    if (gResetLayoutRequested) {
+        gResetLayoutRequested = false;
+        layoutBuilt = false;
+        gDockLeft = gDockRight = gDockBottom = gDockCenter = 0;
+        gForceRedockFrames = 2;
     }
+    // Diagnostic trigger: force one reset a few frames after the initial
+    // build so the re-dock path can be exercised under CMZ_UI_LIVE_DEBUG.
+    if (std::getenv("CMZ_UI_TEST_RESET") && layoutBuilt && startupFrames == 8)
+        gResetLayoutRequested = true;
+    const bool sized = vp->WorkSize.x >= 320.0f && vp->WorkSize.y >= 240.0f;
+    const bool stable = lastVpSize.x == vp->WorkSize.x &&
+                        lastVpSize.y == vp->WorkSize.y;
+    if (sized && !layoutBuilt && (stable || startupFrames > 60)) {
+        buildDockLayout(dockspace, vp);
+        layoutBuilt = true;
+    }
+    lastVpSize = vp->WorkSize;
+    if (gForceRedockFrames > 0) gForceRedockFrames--;
+
+    // Wait for the layout before creating any panels: windows must be born
+    // docked into the final layout. Re-docking an already-created window
+    // mid-frame leaves it invisible for a few frames while the dock node
+    // settles.
+    if (!layoutBuilt) return;
+
     // Submit the dockspace over the whole viewport (the builder nodes above
     // keep their geometry; the root node follows the viewport).
     ImGui::DockSpaceOverViewport(dockspace, vp, ImGuiDockNodeFlags_PassthruCentralNode);
+
+    // Make the viewport explicit: a thin border around the central node
+    // through which the 3D scene shows.
+    if (ImGuiDockNode* c = ImGui::DockBuilderGetNode(gDockCenter)) {
+        ImDrawList* bg = ImGui::GetBackgroundDrawList();
+        const ImVec2 tl = c->Pos;
+        const ImVec2 br(c->Pos.x + c->Size.x, c->Pos.y + c->Size.y);
+        bg->AddRect(tl, br, IM_COL32(90, 140, 210, 120), 0.0f, 0, 1.5f);
+    }
 
     drawStatsPanel();       // Inspector  -> left
     drawBrowserPanel();     // Explorer   -> bottom
@@ -987,39 +1076,19 @@ int main(int argc, char** argv) {
 
         // Screenshot mode: capture this frame (3D only, no UI) and exit.
         // CMZ_UI_SHOT=1 additionally renders the ImGui layout into the shot.
-        // ImGui hides freshly created windows for one frame until they
-        // calculate their size, so with the UI we capture on the second frame.
         if (!shotPath.empty()) {
             static int shotFrame = 0;
             shotFrame++;
             const bool wantUI = std::getenv("CMZ_UI_SHOT") != nullptr;
             if (wantUI) {
                 drawUI(mvp);
-                if (shotFrame < 2) continue;  // let the windows size themselves
+                // The dock layout builds once the window size stabilizes,
+                // and ImGui hides freshly created windows for one frame.
+                // Capture the first frame where panels exist and are shown.
+                ImGuiWindow* insp = ImGui::FindWindowByName("Inspector");
+                if (!insp || insp->Hidden) continue;
             }
-            if (std::getenv("CMZ_UI_DEBUG")) {
-                ImGuiViewport* dvp = ImGui::GetMainViewport();
-                std::fprintf(stderr, "[ui-dbg] viewport %.0fx%.0f workpos=(%.0f,%.0f)\n",
-                             dvp->Size.x, dvp->Size.y, dvp->WorkPos.x, dvp->WorkPos.y);
-                struct { const char* name; ImGuiID id; } nodes[] = {
-                    {"left", gDockLeft}, {"right", gDockRight}, {"bottom", gDockBottom}};
-                for (auto& nd : nodes) {
-                    if (ImGuiDockNode* n = ImGui::DockBuilderGetNode(nd.id))
-                        std::fprintf(stderr,
-                                     "[ui-dbg] node %-6s pos=(%.0f,%.0f) size=(%.0f,%.0f)\n",
-                                     nd.name, n->Pos.x, n->Pos.y, n->Size.x, n->Size.y);
-                }
-                const char* names[] = {"Inspector", "Asset Browser", "Display",
-                                       "Animation", "Rendering"};
-                for (const char* n : names) {
-                    if (ImGuiWindow* w = ImGui::FindWindowByName(n))
-                        std::fprintf(stderr,
-                                     "[ui-dbg] %-13s pos=(%.0f,%.0f) size=(%.0f,%.0f) "
-                                     "docked=%u\n",
-                                     n, w->Pos.x, w->Pos.y, w->Size.x, w->Size.y,
-                                     w->DockId);
-                }
-            }
+            if (std::getenv("CMZ_UI_DEBUG")) dumpUILayout();
             if (wantUI) {
                 ImGui::Render();
                 ImDrawData* dd = ImGui::GetDrawData();
@@ -1039,12 +1108,21 @@ int main(int argc, char** argv) {
         }
 
         // F = frame the loaded asset (checked inside the frame so ImGui input
-        // state is current).
+        // state is current). F5 = reset the dock layout to its defaults.
         if (ImGui::IsKeyPressed(ImGuiKey_F) && !gState.assetPath.empty()) frameOnAsset();
+        if (ImGui::IsKeyPressed(ImGuiKey_F5)) gResetLayoutRequested = true;
 
         if (!std::getenv("CMZ_NO_UI")) drawUI(mvp);
         ImGui::Render();
         ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+
+        // Live layout diagnostics: dump the dock geometry periodically
+        // (every frame while exercising the reset path).
+        if (std::getenv("CMZ_UI_LIVE_DEBUG")) {
+            static int uiDbgFrames = 0;
+            const int period = std::getenv("CMZ_UI_TEST_RESET") ? 1 : 30;
+            if (++uiDbgFrames % period == 0) dumpUILayout();
+        }
 
         glfwSwapBuffers(win);
 

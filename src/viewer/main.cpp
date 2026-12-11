@@ -491,7 +491,8 @@ void handleInput(GLFWwindow* win) {
 
         if (haveLast) {
             float dx = float(mx - lastX), dy = float(my - lastY);
-            if (lb) gState.camera.orbit(dx, dy, 0.25f);
+            // Horizontal orbit is inverted (X axis) to match the expected drag direction.
+            if (lb) gState.camera.orbit(-dx, dy, 0.25f);
             if (rb || mb) gState.camera.pan(dx, dy, io.DisplaySize.y);
         }
         if (io.MouseWheel != 0.0f) gState.camera.zoom(io.MouseWheel);

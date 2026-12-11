@@ -14,12 +14,15 @@
 #include "parsing/ModelLoader.h"
 #include "viewer/Camera.h"
 #include "viewer/ModelRenderer.h"
+#include "viewer/SkinnedAnimator.h"
 #include "viewer/TextureCache.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <string>
 #include <unordered_map>
@@ -50,6 +53,9 @@ struct ViewerState {
     cmz::ModelRenderer renderer;
     cmz::GpuModel gpuModel;
 
+    // Animation playback (skinned models only)
+    cmz::SkinnedAnimator animator;
+
     // File browser
     std::string browseDir;
     std::string pendingPath;  // path typed into the location field
@@ -58,12 +64,18 @@ struct ViewerState {
     bool showGrid = true;
     bool showAxes = true;
     bool wireframe = false;
+    bool vsync = true;
     std::vector<bool> meshVisible;  // per-mesh visibility (models)
+
+    // Frame statistics (recomputed once per second)
+    float fps = 0.0f;
+    float frameMs = 0.0f;
 
     cmz::Camera camera;
 };
 
 ViewerState gState;
+GLFWwindow* gWin = nullptr;  // for runtime glfwSwapInterval changes
 
 // GL resources for the debug overlay (grid + axes)
 struct DebugOverlay {
@@ -133,8 +145,11 @@ void rebuildGpuModel() {
         }
     }
     gState.renderer.clear(gState.gpuModel);
-    if (gState.asset.model)
+    gState.animator.clear();
+    if (gState.asset.model) {
         gState.renderer.build(gState.gpuModel, gState.asset, gState.textureIndex, gState.texCache);
+        gState.animator.setup(*gState.asset.model);
+    }
 }
 
 void loadAssetFile(const fs::path& p) {
@@ -404,6 +419,50 @@ void drawOptionsPanel() {
     ImGui::Checkbox("Grid", &gState.showGrid);
     ImGui::Checkbox("Axes", &gState.showAxes);
     ImGui::Checkbox("Wireframe", &gState.wireframe);
+    if (ImGui::Checkbox("VSync", &gState.vsync) && gWin)
+        glfwSwapInterval(gState.vsync ? 1 : 0);
+    ImGui::Separator();
+    ImGui::Text("FPS: %.0f  (%.2f ms/frame)", gState.fps, gState.frameMs);
+    ImGui::End();
+}
+
+void drawAnimationPanel() {
+    if (!gState.animator.valid()) return;
+    ImGui::Begin("Animation");
+    if (!gState.animator.clips().empty()) {
+        // Clip selector.
+        int cur = gState.animator.clipIndex();
+        const char* preview = (cur >= 0) ? gState.animator.clips()[cur].first.c_str() : "-";
+        if (ImGui::BeginCombo("Clip", preview)) {
+            for (size_t i = 0; i < gState.animator.clips().size(); i++) {
+                bool selected = (int(i) == cur);
+                if (ImGui::Selectable(gState.animator.clips()[i].first.c_str(), selected))
+                    gState.animator.setClipIndex(int(i));
+                if (selected) ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+
+        if (ImGui::Button(gState.animator.playing() ? "Pause" : "Play"))
+            gState.animator.setPlaying(!gState.animator.playing());
+        ImGui::SameLine();
+        if (ImGui::Button("Restart")) {
+            gState.animator.setTime(0.0);
+            gState.animator.setPlaying(true);
+        }
+        bool loop = gState.animator.loop();
+        if (ImGui::Checkbox("Loop", &loop)) gState.animator.setLoop(loop);
+        float speed = gState.animator.speed();
+        if (ImGui::SliderFloat("Speed", &speed, 0.05f, 3.0f, "%.2fx"))
+            gState.animator.setSpeed(speed);
+        double t = gState.animator.time();
+        double tMin = 0.0, tMax = gState.animator.duration();
+        if (ImGui::SliderScalar("Time", ImGuiDataType_Double, &t, &tMin, &tMax, "%.3f s"))
+            gState.animator.setTime(t);
+        ImGui::TextDisabled("duration: %.3f s", gState.animator.duration());
+    } else {
+        ImGui::TextDisabled("No animation clips.");
+    }
     ImGui::End();
 }
 
@@ -411,6 +470,7 @@ void drawUI(const float mvp[16]) {
     drawBrowserPanel();
     drawStatsPanel();
     drawOptionsPanel();
+    drawAnimationPanel();
 }
 
 // ---------------------------------------------------------------------------
@@ -511,10 +571,17 @@ int main(int argc, char** argv) {
         std::string a = argv[i];
         if (a == "--screenshot" && i + 1 < argc) {
             shotPath = argv[++i];
+        } else if (a == "--no-vsync") {
+            gState.vsync = false;
         } else if (a.rfind("--", 0) != 0) {
             assetArg = a;
         }
     }
+
+    // Environment overrides for diagnostics / clean captures.
+    if (std::getenv("CMZ_NO_GRID")) gState.showGrid = false;
+    if (std::getenv("CMZ_NO_AXES")) gState.showAxes = false;
+    if (std::getenv("CMZ_WIREFRAME")) gState.wireframe = true;
 
     if (!glfwInit()) {
         std::fprintf(stderr, "glfwInit failed\n");
@@ -533,7 +600,8 @@ int main(int argc, char** argv) {
         return 1;
     }
     glfwMakeContextCurrent(win);
-    glfwSwapInterval(1);
+    gWin = win;
+    glfwSwapInterval(gState.vsync ? 1 : 0);
 
     // ImGui setup
     IMGUI_CHECKVERSION();
@@ -602,6 +670,17 @@ int main(int argc, char** argv) {
             glBindVertexArray(0);
         }
 
+        // Animation playback + CPU skinning (skinned models only).
+        if (gState.animator.valid()) {
+            static double lastAnimTime = 0.0;
+            double now = glfwGetTime();
+            float dt = lastAnimTime > 0.0 ? float(now - lastAnimTime) : 0.0f;
+            lastAnimTime = now;
+            if (dt > 0.1f) dt = 0.1f;  // clamp after stalls / first frame
+            gState.animator.update(dt);
+            gState.renderer.updateSkinned(gState.gpuModel, gState.animator.skinMats());
+        }
+
         // Loaded model
         if (!gState.assetPath.empty() && !gState.gpuModel.parts.empty()) {
             gState.renderer.draw(gState.gpuModel, mvp, gState.wireframe, gState.meshVisible);
@@ -623,11 +702,30 @@ int main(int argc, char** argv) {
         // state is current).
         if (ImGui::IsKeyPressed(ImGuiKey_F) && !gState.assetPath.empty()) frameOnAsset();
 
-        drawUI(mvp);
+        if (!std::getenv("CMZ_NO_UI")) drawUI(mvp);
         ImGui::Render();
         ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
 
         glfwSwapBuffers(win);
+
+        // Frame statistics, recomputed once per second. Set CMZ_FPS_LOG=1 to
+        // also log to stderr (useful for headless/diagnostic runs).
+        {
+            static int frames = 0;
+            static double lastReport = 0.0;
+            double now = glfwGetTime();
+            frames++;
+            if (now - lastReport >= 1.0) {
+                double secs = now - lastReport;
+                gState.fps = float(frames / secs);
+                gState.frameMs = float(1000.0 * secs / frames);
+                lastReport = now;
+                frames = 0;
+                if (std::getenv("CMZ_FPS_LOG"))
+                    std::fprintf(stderr, "[viewer] fps=%.1f frame=%.2f ms\n",
+                                 gState.fps, gState.frameMs);
+            }
+        }
     }
 
     ImGui_ImplOpenGL3_Shutdown();

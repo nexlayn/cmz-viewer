@@ -2,7 +2,11 @@
 #define GL_GLEXT_PROTOTYPES
 #include "viewer/ModelRenderer.h"
 
+#include <algorithm>
 #include <cstdio>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 
 namespace cmz {
@@ -171,8 +175,11 @@ void ModelRenderer::shutdown() {
 }
 
 void ModelRenderer::clear(GpuModel& model) {
-    for (auto& p : model.parts)
+    for (auto& p : model.parts) {
         if (p.vao) glDeleteVertexArrays(1, &p.vao);
+        if (p.skinVao) glDeleteVertexArrays(1, &p.skinVao);
+        if (p.skinVbo) glDeleteBuffers(1, &p.skinVbo);
+    }
     for (GLuint b : model.ownedBuffers) glDeleteBuffers(1, &b);
     model.parts.clear();
     model.ownedBuffers.clear();
@@ -183,6 +190,12 @@ void ModelRenderer::build(GpuModel& out, const ParsedAsset& asset,
                           TextureCache& texCache) {
     if (!asset.model) return;
     const Model& m = *asset.model;
+
+    // Does the model carry skinning data (model-level tag or any mesh tag)?
+    bool hasSkinData = (bool)m.skin;
+    if (!hasSkinData)
+        for (const Mesh& mesh : m.meshes)
+            if (mesh.skin) { hasSkinData = true; break; }
 
     // Shared vertex/index buffers, uploaded once each.
     std::unordered_map<int32_t, GLuint> vboFor, iboFor;
@@ -203,6 +216,34 @@ void ModelRenderer::build(GpuModel& out, const ParsedAsset& asset,
         const SharedResource& sr = asset.sharedResources[idx];
         if (const auto* e = std::get_if<std::shared_ptr<Effect>>(&sr.value)) return e->get();
         return nullptr;
+    };
+    // Classic-build props carry their material in the part's effect slot as a
+    // BasicEffect (external texture ref + tint) instead of a DNAEffect.
+    auto basicEffectAt = [&](int32_t idx) -> const BasicEffectMaterial* {
+        if (idx < 0 || idx >= (int32_t)asset.sharedResources.size()) return nullptr;
+        const SharedResource& sr = asset.sharedResources[idx];
+        if (const auto* e = std::get_if<std::shared_ptr<BasicEffectMaterial>>(&sr.value)) return e->get();
+        return nullptr;
+    };
+    // Classic-build skinned characters carry a SkinnedEffect material instead.
+    auto skinnedEffectAt = [&](int32_t idx) -> const SkinnedEffectMaterial* {
+        if (idx < 0 || idx >= (int32_t)asset.sharedResources.size()) return nullptr;
+        const SharedResource& sr = asset.sharedResources[idx];
+        if (const auto* e = std::get_if<std::shared_ptr<SkinnedEffectMaterial>>(&sr.value)) return e->get();
+        return nullptr;
+    };
+    auto loadTextureRef = [&](const std::string& ref) -> GLuint {
+        std::string key = resolveRefKey(asset.assetName, ref);
+        auto it = textureIndex.find(key);
+        if (it == textureIndex.end() || !it->second) {
+            std::fprintf(stderr, "[renderer] diffuse ref not in index: %s\n", key.c_str());
+            return 0;
+        }
+        GLuint t = texCache.getOrCreate(key, *it->second);
+        if (!t)
+            std::fprintf(stderr, "[renderer] texture upload failed: %s (fmt %d)\n",
+                         key.c_str(), (int)it->second->format);
+        return t;
     };
 
     auto getVBO = [&](int32_t idx) -> GLuint {
@@ -247,49 +288,98 @@ void ModelRenderer::build(GpuModel& out, const ParsedAsset& asset,
             gp.indexByteOffset = size_t(part.startIndex) * (ib->sixteenBits ? 2 : 4);
             gp.indexCount = GLsizei(part.primitiveCount) * 3;
 
-            glGenVertexArrays(1, &gp.vao);
-            glBindVertexArray(gp.vao);
-            glBindBuffer(GL_ARRAY_BUFFER, vbo);
-            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
-
-            const int32_t stride = vb->declaration.vertexStride;
-            bool hasNormal = false, hasColor = false;
+            // Skinned part? Requires blend indices + weights in the vertex
+            // declaration and skin data on the model (animator handles pose).
+            int32_t blendIdxOff = -1, blendWOff = -1;
             for (const VertexElement& el : vb->declaration.elements) {
-                int loc, comps;
-                GLenum type;
-                GLboolean norm;
-                if (!attributeFor(el.usage, loc, comps, type, norm)) continue;
-                // Position/normal/UV want float attributes sized to the element.
-                if (loc == 0 || loc == 1) {
-                    int fc = formatComponents(el.format);
-                    if (fc >= 3) comps = 3;  // read first 3 components
-                    type = formatType(el.format);
-                    norm = (type == GL_UNSIGNED_BYTE) ? GL_TRUE : GL_FALSE;
-                }
-                glEnableVertexAttribArray(loc);
-                glVertexAttribPointer(loc, comps, type, norm, stride,
-                                      (const void*)intptr_t(el.offset));
-                if (loc == 1) hasNormal = true;
-                if (loc == 3) hasColor = true;
+                if (el.usage == VertexElementUsage::BlendIndices) blendIdxOff = el.offset;
+                if (el.usage == VertexElementUsage::BlendWeight) blendWOff = el.offset;
             }
-            glBindVertexArray(0);
-            gp.hasNormal = hasNormal;
-            gp.useVertexColor = hasColor;
+            gp.skinned = hasSkinData && blendIdxOff >= 0 && blendWOff >= 0;
+
+            if (gp.skinned) {
+                // Source layout for the CPU skinning pass.
+                gp.srcVB = vb;
+                gp.vertOffset = part.vertexOffset;
+                gp.vertCount = part.numVertices;
+                gp.srcStride = vb->declaration.vertexStride;
+                gp.srcBlendIdxOff = blendIdxOff;
+                gp.srcBlendWOff = blendWOff;
+                bool hasColorSrc = false;
+                for (const VertexElement& el : vb->declaration.elements) {
+                    switch (el.usage) {
+                        case VertexElementUsage::Position: gp.srcPosOff = el.offset; break;
+                        case VertexElementUsage::Normal: gp.srcNormOff = el.offset; break;
+                        case VertexElementUsage::TextureCoordinate: gp.srcUVOff = el.offset; break;
+                        case VertexElementUsage::Color:
+                            gp.srcColorOff = el.offset;
+                            hasColorSrc = true;
+                            break;
+                        default: break;
+                    }
+                }
+                gp.useVertexColor = hasColorSrc;
+
+                // Output layout: pos@0, normal@12, uv@24 [, color@32 (4 bytes)].
+                gp.skinOutStride = hasColorSrc ? 36 : 32;
+                gp.skinStaging.assign(size_t(part.numVertices) * (gp.skinOutStride / 4), 0.0f);
+
+                glGenVertexArrays(1, &gp.skinVao);
+                glGenBuffers(1, &gp.skinVbo);
+                glBindVertexArray(gp.skinVao);
+                glBindBuffer(GL_ARRAY_BUFFER, gp.skinVbo);
+                glBufferData(GL_ARRAY_BUFFER,
+                             ssize_t(gp.skinStaging.size() * sizeof(float)),
+                             nullptr, GL_DYNAMIC_DRAW);
+                glEnableVertexAttribArray(0);
+                glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, gp.skinOutStride, (void*)0);
+                glEnableVertexAttribArray(1);
+                glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, gp.skinOutStride, (void*)12);
+                glEnableVertexAttribArray(2);
+                glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, gp.skinOutStride, (void*)24);
+                if (hasColorSrc) {
+                    glEnableVertexAttribArray(3);
+                    glVertexAttribPointer(3, 4, GL_UNSIGNED_BYTE, GL_TRUE, gp.skinOutStride,
+                                          (void*)32);
+                }
+                glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
+                glBindVertexArray(0);
+            } else {
+                glGenVertexArrays(1, &gp.vao);
+                glBindVertexArray(gp.vao);
+                glBindBuffer(GL_ARRAY_BUFFER, vbo);
+                glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
+
+                const int32_t stride = vb->declaration.vertexStride;
+                bool hasNormal = false, hasColor = false;
+                for (const VertexElement& el : vb->declaration.elements) {
+                    int loc, comps;
+                    GLenum type;
+                    GLboolean norm;
+                    if (!attributeFor(el.usage, loc, comps, type, norm)) continue;
+                    // Position/normal/UV want float attributes sized to the element.
+                    if (loc == 0 || loc == 1) {
+                        int fc = formatComponents(el.format);
+                        if (fc >= 3) comps = 3;  // read first 3 components
+                        type = formatType(el.format);
+                        norm = (type == GL_UNSIGNED_BYTE) ? GL_TRUE : GL_FALSE;
+                    }
+                    glEnableVertexAttribArray(loc);
+                    glVertexAttribPointer(loc, comps, type, norm, stride,
+                                          (const void*)intptr_t(el.offset));
+                    if (loc == 1) hasNormal = true;
+                    if (loc == 3) hasColor = true;
+                }
+                glBindVertexArray(0);
+                gp.hasNormal = hasNormal;
+                gp.useVertexColor = hasColor;
+            }
 
             // Texture: DNAEffect "DiffuseTexture" parameter -> texture asset.
             if (const Effect* eff = effectAt(part.effectIndex)) {
                 for (const EffectParameterBinding& b : eff->parameters) {
                     if (b.name == "DiffuseTexture" && b.externalTexture) {
-                        std::string key = resolveRefKey(asset.assetName, *b.externalTexture);
-                        auto it = textureIndex.find(key);
-                        if (it == textureIndex.end() || !it->second) {
-                            std::fprintf(stderr, "[renderer] diffuse ref not in index: %s\n", key.c_str());
-                        } else {
-                            gp.texture = texCache.getOrCreate(key, *it->second);
-                            if (!gp.texture)
-                                std::fprintf(stderr, "[renderer] texture upload failed: %s (fmt %d)\n",
-                                             key.c_str(), (int)it->second->format);
-                        }
+                        gp.texture = loadTextureRef(*b.externalTexture);
                         break;
                     }
                 }
@@ -301,6 +391,32 @@ void ModelRenderer::build(GpuModel& out, const ParsedAsset& asset,
                         break;
                     }
                 }
+            } else if (const BasicEffectMaterial* be = basicEffectAt(part.effectIndex)) {
+                // Classic build: part material is a BasicEffect with an
+                // external texture reference and a tint.
+                if (!be->externalTexture.empty())
+                    gp.texture = loadTextureRef(be->externalTexture);
+                gp.diffuseColor.x = be->diffuseColor.x;
+                gp.diffuseColor.y = be->diffuseColor.y;
+                gp.diffuseColor.z = be->diffuseColor.z;
+                gp.diffuseColor.w = be->alpha;
+            } else if (const SkinnedEffectMaterial* se = skinnedEffectAt(part.effectIndex)) {
+                // Classic skinned characters: SkinnedEffect material. The
+                // three serialized colors are lighting state the game runtime
+                // partially overwrites; use colorC as the tint when present,
+                // else colorA, else white (textures carry the actual color).
+                if (!se->textureName.empty())
+                    gp.texture = loadTextureRef(se->textureName);
+                auto nonBlack = [](const Vec3& c) {
+                    return c.x != 0.0f || c.y != 0.0f || c.z != 0.0f;
+                };
+                const Vec3& tint = nonBlack(se->colorC) ? se->colorC
+                                 : nonBlack(se->colorA) ? se->colorA
+                                 : Vec3{1, 1, 1};
+                gp.diffuseColor.x = tint.x;
+                gp.diffuseColor.y = tint.y;
+                gp.diffuseColor.z = tint.z;
+                gp.diffuseColor.w = se->alpha;
             }
             // Mesh-level BasicEffect material as a fallback tint.
             if (mesh.material) {
@@ -314,10 +430,120 @@ void ModelRenderer::build(GpuModel& out, const ParsedAsset& asset,
         }
     }
 
-    size_t textured = 0;
-    for (const auto& p : out.parts) if (p.texture) textured++;
-    std::fprintf(stderr, "[renderer] built %d parts (%d textured)\n",
-                 (int)out.parts.size(), (int)textured);
+    size_t textured = 0, skinned = 0;
+    for (const auto& p : out.parts) {
+        if (p.texture) textured++;
+        if (p.skinned) skinned++;
+    }
+    std::fprintf(stderr, "[renderer] built %d parts (%d textured, %d skinned)\n",
+                 (int)out.parts.size(), (int)textured, (int)skinned);
+}
+
+namespace {
+inline float rdF(const uint8_t* p) {
+    float f;
+    std::memcpy(&f, p, sizeof(f));
+    return f;
+}
+}  // namespace
+
+void ModelRenderer::updateSkinned(GpuModel& model, const std::vector<Mat4>& skinMats) {
+    if (skinMats.empty()) return;
+    for (GpuMeshPart& gp : model.parts) {
+        if (!gp.skinned || !gp.srcVB || gp.skinStaging.empty()) continue;
+        const std::vector<uint8_t>& src = gp.srcVB->data;
+        std::vector<float>& out = gp.skinStaging;
+        const int32_t stride = gp.srcStride;
+        size_t vi = 0;
+        for (int32_t v = 0; v < gp.vertCount; v++) {
+            const size_t vbase = size_t(gp.vertOffset + v) * stride;
+            if (vbase + stride > src.size()) break;
+            const uint8_t* b = src.data() + vbase;
+
+            float px = 0, py = 0, pz = 0;
+            float nx = 0, ny = 1, nz = 0;
+            float u = 0, tv = 0;
+            uint8_t c0 = 255, c1 = 255, c2 = 255, c3 = 255;
+            if (gp.srcPosOff >= 0 && gp.srcPosOff + 12 <= stride) {
+                px = rdF(b + gp.srcPosOff); py = rdF(b + gp.srcPosOff + 4);
+                pz = rdF(b + gp.srcPosOff + 8);
+            }
+            if (gp.srcNormOff >= 0 && gp.srcNormOff + 12 <= stride) {
+                nx = rdF(b + gp.srcNormOff); ny = rdF(b + gp.srcNormOff + 4);
+                nz = rdF(b + gp.srcNormOff + 8);
+            }
+            if (gp.srcUVOff >= 0 && gp.srcUVOff + 8 <= stride) {
+                u = rdF(b + gp.srcUVOff); tv = rdF(b + gp.srcUVOff + 4);
+            }
+            if (gp.srcColorOff >= 0 && gp.srcColorOff + 4 <= stride) {
+                c0 = b[gp.srcColorOff]; c1 = b[gp.srcColorOff + 1];
+                c2 = b[gp.srcColorOff + 2]; c3 = b[gp.srcColorOff + 3];
+            }
+            int32_t bi[4] = {0, 0, 0, 0};
+            float bw[4] = {1, 0, 0, 0};
+            if (gp.srcBlendIdxOff >= 0 && gp.srcBlendIdxOff + 4 <= stride)
+                for (int k = 0; k < 4; k++) bi[k] = int32_t(b[gp.srcBlendIdxOff + k]);
+            if (gp.srcBlendWOff >= 0 && gp.srcBlendWOff + 16 <= stride)
+                for (int k = 0; k < 4; k++) bw[k] = rdF(b + gp.srcBlendWOff + k * 4);
+
+            // Weighted blend of skin matrices.
+            float M[16] = {0};
+            for (int k = 0; k < 4; k++) {
+                int32_t idx = bi[k];
+                float w = bw[k];
+                if (idx < 0 || size_t(idx) >= skinMats.size() || w == 0.0f) continue;
+                const Mat4& S = skinMats[size_t(idx)];
+                for (int e = 0; e < 16; e++) M[e] += S.m[e] * w;
+            }
+
+            // Position: XNA row-major, row-vector semantics: v' = v * M,
+            // translation lives in the LAST row (m[12..14]).
+            float ox = M[0] * px + M[4] * py + M[8] * pz + M[12];
+            float oy = M[1] * px + M[5] * py + M[9] * pz + M[13];
+            float oz = M[2] * px + M[6] * py + M[10] * pz + M[14];
+            // Normal: upper 3x3 of the same convention, normalized.
+            float nx2 = M[0] * nx + M[4] * ny + M[8] * nz;
+            float ny2 = M[1] * nx + M[5] * ny + M[9] * nz;
+            float nz2 = M[2] * nx + M[6] * ny + M[10] * nz;
+            float nl = std::sqrt(nx2 * nx2 + ny2 * ny2 + nz2 * nz2);
+            if (nl > 1e-8f) { nx2 /= nl; ny2 /= nl; nz2 /= nl; }
+
+            out[vi++] = ox; out[vi++] = oy; out[vi++] = oz;
+            out[vi++] = nx2; out[vi++] = ny2; out[vi++] = nz2;
+            out[vi++] = u; out[vi++] = tv;
+            if (gp.skinOutStride == 36) {
+                // Color: 4 raw bytes at offset 32, written as one punned float.
+                uint8_t cb[4] = {c0, c1, c2, c3};
+                uint32_t cv;
+                std::memcpy(&cv, cb, 4);
+                float cf;
+                std::memcpy(&cf, &cv, 4);
+                out[vi++] = cf;
+            }
+        }
+        glBindBuffer(GL_ARRAY_BUFFER, gp.skinVbo);
+        glBufferData(GL_ARRAY_BUFFER, ssize_t(out.size() * sizeof(float)), out.data(),
+                     GL_DYNAMIC_DRAW);
+
+        // Optional diagnostic: dump the CPU-side skinned bbox (CMZ_SKIN_DEBUG=1).
+        if (std::getenv("CMZ_SKIN_DEBUG")) {
+            static int dumpCount = 0;
+            if (dumpCount < 3) {
+                size_t fstep = size_t(gp.skinOutStride) / 4;
+                float mnx = 1e9f, mny = 1e9f, mnz = 1e9f;
+                float mxx = -1e9f, mxy = -1e9f, mxz = -1e9f;
+                for (size_t f = 0; f + 2 < out.size(); f += fstep) {
+                    mnx = std::min(mnx, out[f]); mxx = std::max(mxx, out[f]);
+                    mny = std::min(mny, out[f + 1]); mxy = std::max(mxy, out[f + 1]);
+                    mnz = std::min(mnz, out[f + 2]); mxz = std::max(mxz, out[f + 2]);
+                }
+                std::fprintf(stderr,
+                             "[skin-dbg] verts=%d bbox x[%.3f,%.3f] y[%.3f,%.3f] z[%.3f,%.3f]\n",
+                             gp.vertCount, mnx, mxx, mny, mxy, mnz, mxz);
+                dumpCount++;
+            }
+        }
+    }
 }
 
 void ModelRenderer::draw(const GpuModel& model, const float mvp[16], bool wireframe,
@@ -336,15 +562,16 @@ void ModelRenderer::draw(const GpuModel& model, const float mvp[16], bool wirefr
             !meshVisibility[gp.meshIndex])
             continue;
 
-        glBindVertexArray(gp.vao);
+        glBindVertexArray(gp.skinned ? gp.skinVao : gp.vao);
         glUniform1i(locUseTex_, gp.texture ? 1 : 0);
         glUniform1i(locUseVColor_, gp.useVertexColor ? 1 : 0);
         glUniform4f(locDiffuse_, gp.diffuseColor.x, gp.diffuseColor.y, gp.diffuseColor.z,
                     gp.diffuseColor.w);
         if (gp.texture) glBindTexture(GL_TEXTURE_2D, gp.texture);
-        if (!gp.hasNormal) {
+        if (!gp.hasNormal && !gp.skinned) {
             // No normal attribute: disable and supply a constant up-facing
-            // normal so lighting still works.
+            // normal so lighting still works. (Skinned parts always emit a
+            // normal slot in their dynamic buffer.)
             glDisableVertexAttribArray(1);
             glVertexAttrib3f(1, 0.0f, 1.0f, 0.0f);
         }

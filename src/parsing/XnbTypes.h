@@ -297,6 +297,25 @@ struct BasicEffectMaterial {
     bool vertexColorEnabled = false;
 };
 
+// Classic-build skinned characters (aliens/zombies/skeletons/demons/dragons)
+// carry their material in the part's effect slot as a SkinnedEffect shared
+// resource. Layout decoded empirically from the 1.9.8 content (the SkinnedEffect
+// content class itself ships only with the game's Windows XNA framework):
+//   string  textureName      - external Texture2D reference ("" = none)
+//   int32   weightsPerVertex - bone weights per vertex (always 4 in samples)
+//   Vector3 colorA/colorB/colorC - lighting colors (runtime overwrites specular)
+//   float   specularPower
+//   float   alpha
+struct SkinnedEffectMaterial {
+    std::string textureName;
+    int32_t weightsPerVertex = 4;
+    Vec3 colorA{1, 1, 1};
+    Vec3 colorB{0, 0, 0};
+    Vec3 colorC{1, 1, 1};
+    float specularPower = 16;
+    float alpha = 1;
+};
+
 // XNA SpriteFont (SpriteFontReader). Characters are stored as Unicode code
 // points (the content stream is UTF-8; XNA's ContentReader decodes chars that
 // way rather than reading fixed-width u16).
@@ -378,7 +397,8 @@ struct SkinnedAnimationData {
 struct SharedResource {
     // Each shared resource is one of the graphics objects below.
     std::variant<std::shared_ptr<VertexBuffer>, std::shared_ptr<IndexBuffer>,
-                 std::shared_ptr<Effect>, std::shared_ptr<BasicEffectMaterial>> value;
+                 std::shared_ptr<Effect>, std::shared_ptr<BasicEffectMaterial>,
+                 std::shared_ptr<SkinnedEffectMaterial>> value;
     std::string typeName;
 };
 

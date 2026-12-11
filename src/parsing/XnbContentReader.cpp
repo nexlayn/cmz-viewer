@@ -424,6 +424,7 @@ Value ContentReader::readObjectDispatch(int readerIndex) {
     if (cls == "VertexDeclarationReader") return readVertexDeclaration();
     if (cls == "EffectReader") return readEffect();
     if (cls == "BasicEffectReader") return readBasicEffect();
+    if (cls == "SkinnedEffectReader") return readSkinnedEffect();
     if (cls == "SpriteFontReader") return readSpriteFont();
 
     // --- external references (content-asset path placeholders) ---
@@ -468,8 +469,9 @@ Value ContentReader::readModel() {
     model->bones.resize(boneCount);
 
     for (uint32_t i = 0; i < boneCount; i++) {
+        // Exactly one objref per bone name (MonoGame ModelReader: ReadObject<string>).
+        // Null names are legal (root bones in the classic build) - read ONE object only.
         Value nameVal = readObject();
-        if (nameVal.kind == Value::Kind::Null) nameVal = readObject();  // tolerate double-null? no - keep strict
         model->bones[i].name = (nameVal.kind == Value::Kind::String) ? nameVal.str : std::string();
         model->bones[i].transform = readMatrix();
         model->bones[i].parentIndex = -1;
@@ -655,6 +657,34 @@ Value ContentReader::readBasicEffect() {
     mat->vertexColorEnabled = readBoolean();
 
     v.basicEffect = std::move(mat);
+    return v;
+}
+
+// Classic-build skinned characters store their material as a SkinnedEffect
+// shared resource. Layout decoded empirically from the 1.9.8 content
+// (alien/zombie/skeleton/demon/dragon models): a texture reference string,
+// an int32 (always 4 in every sample - bone weights per vertex), three
+// Vector3 lighting colors, a specular power and an alpha. The game's runtime
+// overwrites the specular parameters per-frame (SkinnedModelEntity
+// .SetEffectParams), so only the texture and the tint matter for display.
+Value ContentReader::readSkinnedEffect() {
+    Value v;
+    v.kind = Value::Kind::SkinnedEffectMaterial;
+    auto mat = std::make_shared<SkinnedEffectMaterial>();
+
+    // Texture reference (plain length-prefixed string; empty = none).
+    mat->textureName = resolveExternalReference("Texture2D");
+
+    mat->weightsPerVertex = readInt32();
+    if (mat->weightsPerVertex < 0 || mat->weightsPerVertex > 64)
+        throw XnbException("implausible skinned-effect weight count");
+    mat->colorA = readVector3();
+    mat->colorB = readVector3();
+    mat->colorC = readVector3();
+    mat->specularPower = readSingle();
+    mat->alpha = readSingle();
+
+    v.skinnedEffect = std::move(mat);
     return v;
 }
 
@@ -1213,6 +1243,7 @@ ParsedAsset ContentReader::readAsset() {
             case Value::Kind::IndexBuffer: sr.value = sv.indexBuffer; break;
             case Value::Kind::Effect: sr.value = sv.effect; break;
             case Value::Kind::BasicEffectMaterial: sr.value = sv.basicEffect; break;
+            case Value::Kind::SkinnedEffectMaterial: sr.value = sv.skinnedEffect; break;
             default:
                 warn("shared resource #" + std::to_string(i) + " has unsupported type '" + sv.typeName + "'");
                 continue;

@@ -9,6 +9,7 @@ add_executable(cmz_viewer
   main.cpp
   Camera.cpp
   ModelRenderer.cpp
+  SkinnedAnimator.cpp
   TextureCache.cpp
 )
 

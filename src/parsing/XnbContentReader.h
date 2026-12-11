@@ -51,6 +51,7 @@ struct Value {
         ParticleEffect,
         SkinnedAnimation,
         BasicEffectMaterial,
+        SkinnedEffectMaterial,
         Unknown,
     };
 
@@ -88,6 +89,7 @@ struct Value {
     std::shared_ptr<ParticleEffect> particleEffect;
     std::shared_ptr<SkinnedAnimationData> skinnedAnimation;
     std::shared_ptr<BasicEffectMaterial> basicEffect;
+    std::shared_ptr<SkinnedEffectMaterial> skinnedEffect;
 
     std::vector<Value> items;                    // Array / List / Dictionary values
     std::vector<std::pair<Value, Value>> pairs;  // Dictionary entries
@@ -164,6 +166,7 @@ private:
     Value readTextureCube();
     Value readEffect();
     Value readBasicEffect();
+    Value readSkinnedEffect();
     Value readSpriteFont();
     Value readParticleEffect();
     Value readSkinnedAnimationData();

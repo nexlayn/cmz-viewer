@@ -27,6 +27,21 @@ struct GpuMeshPart {
     bool useVertexColor = false;
     bool hasNormal = false;
     int32_t meshIndex = -1;       // owning mesh (for visibility toggles)
+
+    // --- skinned parts (CPU skinning; see SkinnedAnimator) ---
+    bool skinned = false;
+    GLuint skinVao = 0;           // dynamic VAO (skinned parts only)
+    GLuint skinVbo = 0;           // dynamic VBO holding skinned positions
+    int32_t skinOutStride = 0;    // bytes: pos3 + norm3 [+ uv2] [+ color4]
+    // Source vertex data (points into the parsed asset's shared resources;
+    // valid as long as the load tree is alive).
+    const VertexBuffer* srcVB = nullptr;
+    int32_t vertOffset = 0;       // part's first vertex within srcVB
+    int32_t srcStride = 0;
+    int32_t srcPosOff = -1, srcNormOff = -1, srcUVOff = -1, srcColorOff = -1;
+    int32_t srcBlendIdxOff = -1, srcBlendWOff = -1;
+    int32_t vertCount = 0;
+    std::vector<float> skinStaging;  // CPU-side skinned output (pos/norm/uv[/color])
 };
 
 struct GpuModel {
@@ -48,6 +63,11 @@ public:
                TextureCache& texCache);
 
     void clear(GpuModel& model);
+
+    // CPU-skinned parts of `model` using `skinMats` (one matrix per skeleton
+    // bone, SkinnedAnimator::skinMats()). Must be called before draw() each
+    // frame; no-op when the model has no skinned parts.
+    void updateSkinned(GpuModel& model, const std::vector<Mat4>& skinMats);
 
     // Draws all parts. `meshVisibility` may be empty (draw everything);
     // otherwise parts whose mesh is marked false are skipped.

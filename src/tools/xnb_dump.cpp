@@ -74,6 +74,12 @@ struct SharedResourcePrinter {
                   << ") alpha=" << mat->alpha << " specPow=" << mat->specularPower
                   << " vcol=" << (mat->vertexColorEnabled ? 1 : 0) << "\n";
     }
+    void operator()(std::shared_ptr<cmz::SkinnedEffectMaterial> mat) const {
+        std::cout << "    [" << i << "] SkinnedEffect tex='" << mat->textureName << "' weights="
+                  << mat->weightsPerVertex << " A=(" << mat->colorA.x << ", " << mat->colorA.y << ", "
+                  << mat->colorA.z << ") C=(" << mat->colorC.x << ", " << mat->colorC.y << ", "
+                  << mat->colorC.z << ") alpha=" << mat->alpha << " specPow=" << mat->specularPower << "\n";
+    }
 };
 
 void dumpDetailed(const cmz::ParsedAsset& asset) {

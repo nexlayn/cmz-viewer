@@ -134,6 +134,7 @@ std::string sharedTypeName(const SharedResource& sr) {
         const char* operator()(std::shared_ptr<IndexBuffer>) const { return "IndexBuffer"; }
         const char* operator()(std::shared_ptr<Effect>) const { return "Effect"; }
         const char* operator()(std::shared_ptr<BasicEffectMaterial>) const { return "BasicEffectMaterial"; }
+        const char* operator()(std::shared_ptr<SkinnedEffectMaterial>) const { return "SkinnedEffectMaterial"; }
     };
     return std::visit(Visitor{}, sr.value);
 }
@@ -193,7 +194,7 @@ std::vector<std::string> verifyAsset(const ParsedAsset& asset) {
                 const SharedResource* vbSr = checkRef(part.vertexBufferIndex, "vertex buffer", {"VertexBuffer"});
                 const SharedResource* ibSr = checkRef(part.indexBufferIndex, "index buffer", {"IndexBuffer"});
                 // The effect slot holds a compiled/DNA effect or a BasicEffect material.
-                checkRef(part.effectIndex, "effect", {"Effect", "BasicEffectMaterial"});
+                checkRef(part.effectIndex, "effect", {"Effect", "BasicEffectMaterial", "SkinnedEffectMaterial"});
 
                 if (vbSr) {
                     const auto& vb = *std::get<std::shared_ptr<VertexBuffer>>(vbSr->value);

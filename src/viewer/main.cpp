@@ -1,0 +1,640 @@
+// cmz_viewer - native Linux OpenGL model viewer for CastleMiner Z assets.
+//
+// Phase 1: window + ImGui + orbit camera + grid/axes + asset browser +
+// stats panel. Mesh rendering is added on top of this scaffold.
+#define GL_GLEXT_PROTOTYPES
+
+#include <GL/glcorearb.h>
+
+#include <imgui.h>
+#include "backends/imgui_impl_glfw.h"
+#include "backends/imgui_impl_opengl3.h"
+#include <GLFW/glfw3.h>
+
+#include "parsing/ModelLoader.h"
+#include "viewer/Camera.h"
+#include "viewer/ModelRenderer.h"
+#include "viewer/TextureCache.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include <zlib.h>
+
+namespace fs = std::filesystem;
+
+// ---------------------------------------------------------------------------
+// Viewer state
+// ---------------------------------------------------------------------------
+
+struct ViewerState {
+    // Currently loaded asset
+    std::string assetPath;   // empty until something is loaded
+    cmz::ParsedAsset asset;
+    std::string loadError;
+
+    // Full dependency tree of the loaded asset (kept alive so textureIndex
+    // pointers stay valid) and a canonical-path -> Texture2D index built
+    // from it.
+    std::vector<cmz::ParsedAsset> tree;
+    std::unordered_map<std::string, const cmz::Texture2D*> textureIndex;
+
+    // GPU-side model
+    cmz::TextureCache texCache;
+    cmz::ModelRenderer renderer;
+    cmz::GpuModel gpuModel;
+
+    // File browser
+    std::string browseDir;
+    std::string pendingPath;  // path typed into the location field
+
+    // Display options
+    bool showGrid = true;
+    bool showAxes = true;
+    bool wireframe = false;
+    std::vector<bool> meshVisible;  // per-mesh visibility (models)
+
+    cmz::Camera camera;
+};
+
+ViewerState gState;
+
+// GL resources for the debug overlay (grid + axes)
+struct DebugOverlay {
+    GLuint vao = 0, vbo = 0;
+    GLsizei vertexCount = 0;
+    GLuint program = 0;   // simple unlit colored-line shader
+    GLint locMVP = -1;
+};
+DebugOverlay gDebug;
+
+// ---------------------------------------------------------------------------
+// Game-root / content-dir discovery
+// ---------------------------------------------------------------------------
+fs::path exeDir() {
+    std::error_code ec;
+    fs::path p = fs::canonical("/proc/self/exe", ec);
+    if (ec) return fs::current_path();
+    return p.parent_path();
+}
+
+// The viewer lives in <game>/cmz-viewer/build; walk up to find Content/.
+fs::path findContentDir() {
+    fs::path dir = exeDir();
+    for (int i = 0; i < 6 && !dir.empty(); i++, dir = dir.parent_path()) {
+        fs::path content = dir / "Content";
+        std::error_code ec;
+        if (fs::is_directory(content, ec)) return content;
+    }
+    return {};
+}
+
+// ---------------------------------------------------------------------------
+// Asset loading
+// ---------------------------------------------------------------------------
+void frameOnAsset() {
+    auto& a = gState.asset;
+    if (a.model) {
+        // Frame the union of all mesh bounding spheres.
+        float cx = 0, cy = 0, cz = 0, maxR = 0;
+        int n = 0;
+        for (const auto& m : a.model->meshes) {
+            cx += m.boundingSphere.center.x;
+            cy += m.boundingSphere.center.y;
+            cz += m.boundingSphere.center.z;
+            maxR = std::max(maxR, m.boundingSphere.radius);
+            n++;
+        }
+        if (n > 0) {
+            float center[3] = {cx / n, cy / n, cz / n};
+            gState.camera.frameSphere(center, std::max(maxR, 0.05f));
+        }
+        gState.meshVisible.assign(a.model->meshes.size(), true);
+    } else if (a.texture) {
+        gState.camera.target[0] = gState.camera.target[1] = gState.camera.target[2] = 0;
+        gState.camera.distance = 3.0f;
+    }
+}
+
+// Rebuilds the GPU model + texture index from the current load tree.
+void rebuildGpuModel() {
+    gState.textureIndex.clear();
+    for (const auto& a : gState.tree) {
+        if (a.texture) {
+            std::error_code ec;
+            fs::path canon = fs::weakly_canonical(a.assetName, ec);
+            gState.textureIndex[ec ? a.assetName : canon.string()] = &*a.texture;
+        }
+    }
+    gState.renderer.clear(gState.gpuModel);
+    if (gState.asset.model)
+        gState.renderer.build(gState.gpuModel, gState.asset, gState.textureIndex, gState.texCache);
+}
+
+void loadAssetFile(const fs::path& p) {
+    gState.loadError.clear();
+    try {
+        std::vector<cmz::ParsedAsset> tree = cmz::loadAssetTree(p.string());
+        if (tree.empty()) throw cmz::XnbException("asset tree is empty");
+        gState.tree = std::move(tree);
+        // Dependency order: referenced assets first, the opened asset last.
+        gState.asset = gState.tree.back();
+        gState.assetPath = p.string();
+        rebuildGpuModel();
+        frameOnAsset();
+        std::fprintf(stderr, "[viewer] loaded %s (%d assets in tree)\n",
+                     p.string().c_str(), (int)gState.tree.size());
+    } catch (const std::exception& e) {
+        gState.loadError = e.what();
+        gState.assetPath.clear();
+        gState.tree.clear();
+        gState.textureIndex.clear();
+        gState.renderer.clear(gState.gpuModel);
+        std::fprintf(stderr, "[viewer] load failed: %s\n", e.what());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Debug overlay: grid + axes (colored lines)
+// ---------------------------------------------------------------------------
+GLuint compileShader(GLenum type, const char* src) {
+    GLuint s = glCreateShader(type);
+    glShaderSource(s, 1, &src, nullptr);
+    glCompileShader(s);
+    GLint ok = 0;
+    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[1024];
+        glGetShaderInfoLog(s, sizeof(log), nullptr, log);
+        std::fprintf(stderr, "shader compile error:\n%s\n", log);
+        glDeleteShader(s);
+        return 0;
+    }
+    return s;
+}
+
+bool initDebugOverlay() {
+    static const char* vs = R"GLSL(#version 330 core
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aColor;
+uniform mat4 uMVP;
+out vec3 vColor;
+void main() {
+    gl_Position = uMVP * vec4(aPos, 1.0);
+    vColor = aColor;
+}
+)GLSL";
+    static const char* fsSrc = R"GLSL(#version 330 core
+in vec3 vColor;
+out vec4 FragColor;
+void main() {
+    FragColor = vec4(vColor, 1.0);
+}
+)GLSL";
+
+    GLuint vsO = compileShader(GL_VERTEX_SHADER, vs);
+    GLuint fsO = compileShader(GL_FRAGMENT_SHADER, fsSrc);
+    if (!vsO || !fsO) return false;
+    GLuint prog = glCreateProgram();
+    glAttachShader(prog, vsO);
+    glAttachShader(prog, fsO);
+    glLinkProgram(prog);
+    glDeleteShader(vsO);
+    glDeleteShader(fsO);
+    GLint ok = 0;
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[1024];
+        glGetProgramInfoLog(prog, sizeof(log), nullptr, log);
+        std::fprintf(stderr, "program link error:\n%s\n", log);
+        glDeleteProgram(prog);
+        return false;
+    }
+    gDebug.program = prog;
+    gDebug.locMVP = glGetUniformLocation(prog, "uMVP");
+
+    // Build grid + axis geometry: position + color per vertex.
+    std::vector<float> verts;
+    auto line = [&](float x0, float y0, float z0, float x1, float y1, float z1,
+                    float r, float g, float b) {
+        verts.insert(verts.end(), {x0, y0, z0, r, g, b, x1, y1, z1, r, g, b});
+    };
+
+    const float gridHalf = 20.0f;   // grid extends -20..20 units
+    const float step = 1.0f;
+    const float minor[3] = {0.16f, 0.16f, 0.18f};
+    const float major[3] = {0.30f, 0.30f, 0.34f};
+    for (float v = -gridHalf; v <= gridHalf + 0.5f; v += step) {
+        const float* c = (std::fmod(v, 5.0f) < 0.5f && std::fmod(v, 5.0f) > -0.5f) ? major : minor;
+        line(v, 0, -gridHalf, v, 0, gridHalf, c[0], c[1], c[2]);
+        line(-gridHalf, 0, v, gridHalf, 0, v, c[0], c[1], c[2]);
+    }
+    // Axes (drawn over the grid).
+    line(0, 0, 0, gridHalf, 0, 0, 0.9f, 0.25f, 0.25f);   // X red
+    line(0, 0, 0, 0, gridHalf, 0, 0.25f, 0.9f, 0.25f);   // Y green
+    line(0, 0, 0, 0, 0, gridHalf, 0.3f, 0.5f, 0.95f);    // Z blue
+
+    glGenVertexArrays(1, &gDebug.vao);
+    glGenBuffers(1, &gDebug.vbo);
+    glBindVertexArray(gDebug.vao);
+    glBindBuffer(GL_ARRAY_BUFFER, gDebug.vbo);
+    glBufferData(GL_ARRAY_BUFFER, ssize_t(verts.size() * sizeof(float)), verts.data(), GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float), (void*)0);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 6 * sizeof(float), (void*)(3 * sizeof(float)));
+    glBindVertexArray(0);
+    gDebug.vertexCount = GLsizei(verts.size() / 6);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// UI panels
+// ---------------------------------------------------------------------------
+void drawBrowserPanel() {
+    ImGui::Begin("Asset Browser");
+
+    // Location field (fixed buffer; browseDir is the authoritative state)
+    static char pathBuf[1024] = {0};
+    static bool pathBufDirty = true;
+    if (pathBufDirty) {
+        std::snprintf(pathBuf, sizeof(pathBuf), "%s", gState.browseDir.c_str());
+        pathBufDirty = false;
+    }
+    bool applyPath = false;
+    ImGui::SetNextItemWidth(-1);
+    if (ImGui::InputText("##path", pathBuf, sizeof(pathBuf),
+                         ImGuiInputTextFlags_EnterReturnsTrue))
+        applyPath = true;
+    ImGui::SetNextItemWidth(-1);
+    if (ImGui::Button("Go")) applyPath = true;
+    if (applyPath) {
+        std::error_code ec;
+        if (fs::is_directory(pathBuf, ec)) gState.browseDir = pathBuf;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Up")) {
+        std::error_code ec;
+        fs::path p(gState.browseDir);
+        if (p.has_parent_path() && p.parent_path() != p) gState.browseDir = p.parent_path().string();
+        pathBufDirty = true;
+    }
+
+    ImGui::Separator();
+
+    // Directory listing
+    std::vector<fs::path> dirs, files;
+    {
+        std::error_code ec;
+        for (const auto& e : fs::directory_iterator(gState.browseDir, ec)) {
+            std::error_code e2;
+            if (e.is_directory(e2)) dirs.push_back(e.path());
+            else if (e.path().extension() == ".xnb") files.push_back(e.path());
+        }
+    }
+    std::sort(dirs.begin(), dirs.end());
+    std::sort(files.begin(), files.end());
+
+    ImGui::BeginChild("listing", ImVec2(0, 0), true);
+    for (const auto& d : dirs) {
+        std::string label = d.filename().string() + "/";
+        if (ImGui::Selectable(label.c_str(), false)) {
+            // single click selects; double click enters
+        }
+        if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0)) {
+            gState.browseDir = d.string();
+            pathBufDirty = true;
+        }
+    }
+    for (const auto& f : files) {
+        std::string label = f.filename().string();
+        bool selected = (f.string() == gState.assetPath);
+        if (ImGui::Selectable(label.c_str(), selected)) {
+            // handled on double click below
+        }
+        if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0)) {
+            loadAssetFile(f);
+        }
+    }
+    ImGui::EndChild();
+
+    if (!gState.loadError.empty()) {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.4f, 0.4f, 1.0f));
+        ImGui::TextWrapped("%s", gState.loadError.c_str());
+        ImGui::PopStyleColor();
+    }
+
+    ImGui::End();
+}
+
+void drawStatsPanel() {
+    ImGui::Begin("Model Stats");
+    if (gState.assetPath.empty()) {
+        ImGui::TextDisabled("No asset loaded. Double-click a .xnb file.");
+        ImGui::End();
+        return;
+    }
+
+    ImGui::Text("%s", fs::path(gState.assetPath).filename().string().c_str());
+    ImGui::TextDisabled("%s", gState.assetPath.c_str());
+    ImGui::Separator();
+
+    const auto& a = gState.asset;
+    if (a.model) {
+        const auto& m = *a.model;
+        size_t tris = 0, verts = 0;
+        for (const auto& mesh : m.meshes)
+            for (const auto& p : mesh.parts) {
+                tris += size_t(p.primitiveCount);
+                verts += size_t(p.numVertices);
+            }
+        ImGui::Text("Bones: %d", (int)m.bones.size());
+        ImGui::Text("Meshes: %d", (int)m.meshes.size());
+        ImGui::Text("Vertices: %zu", verts);
+        ImGui::Text("Triangles: %zu", tris);
+        if (m.skin) {
+            ImGui::Text("Skin: %d clips, %d bones", (int)m.skin->clips.size(),
+                        m.skin->skeleton ? (int)m.skin->skeleton->bones.size() : 0);
+        }
+        ImGui::Separator();
+        if (!m.meshes.empty()) {
+            ImGui::Text("Mesh visibility:");
+            for (size_t i = 0; i < m.meshes.size(); i++) {
+                std::string label = m.meshes[i].name.empty()
+                                        ? ("mesh " + std::to_string(i))
+                                        : m.meshes[i].name;
+                bool vis = gState.meshVisible[i];
+                if (ImGui::Checkbox(label.c_str(), &vis)) gState.meshVisible[i] = vis;
+            }
+        }
+    } else if (a.texture) {
+        ImGui::Text("Texture2D: %d x %d", a.texture->width, a.texture->height);
+        ImGui::Text("Format: %d", (int)a.texture->format);
+        ImGui::Text("Mip levels: %d", (int)a.texture->levels.size());
+    } else if (a.textureCube) {
+        ImGui::Text("TextureCube: %d, levels %d", a.textureCube->size, a.textureCube->levels);
+    } else if (a.font) {
+        ImGui::Text("SpriteFont: %d glyphs", (int)a.font->glyphs.size());
+    } else if (a.particleEffect) {
+        ImGui::Text("ParticleEffect: '%s'", a.particleEffect->textureAssetRef.c_str());
+    } else if (a.spriteManager) {
+        ImGui::Text("SpriteManager: %d sprites", (int)a.spriteManager->sprites.size());
+    } else if (a.effect) {
+        ImGui::Text("Effect: %d bytes bytecode", (int)a.effect->bytecode.size());
+    } else {
+        ImGui::TextDisabled("Asset type not visualized yet: %s",
+                            a.readerType.substr(0, a.readerType.find(',')).c_str());
+    }
+
+    ImGui::Separator();
+    ImGui::Text("Shared resources: %d", (int)a.sharedResources.size());
+    ImGui::Text("External refs: %d", (int)a.externalReferences.size());
+
+    ImGui::End();
+}
+
+void drawOptionsPanel() {
+    ImGui::Begin("Display");
+    ImGui::Checkbox("Grid", &gState.showGrid);
+    ImGui::Checkbox("Axes", &gState.showAxes);
+    ImGui::Checkbox("Wireframe", &gState.wireframe);
+    ImGui::End();
+}
+
+void drawUI(const float mvp[16]) {
+    drawBrowserPanel();
+    drawStatsPanel();
+    drawOptionsPanel();
+}
+
+// ---------------------------------------------------------------------------
+// Input
+// ---------------------------------------------------------------------------
+void handleInput(GLFWwindow* win) {
+    ImGuiIO& io = ImGui::GetIO();
+    static double lastX = 0, lastY = 0;
+    static bool haveLast = false;
+
+    double mx, my;
+    glfwGetCursorPos(win, &mx, &my);
+
+    if (!io.WantCaptureMouse) {
+        bool lb = glfwGetMouseButton(win, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
+        bool rb = glfwGetMouseButton(win, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS;
+        bool mb = glfwGetMouseButton(win, GLFW_MOUSE_BUTTON_MIDDLE) == GLFW_PRESS;
+
+        if (haveLast) {
+            float dx = float(mx - lastX), dy = float(my - lastY);
+            if (lb) gState.camera.orbit(dx, dy, 0.25f);
+            if (rb || mb) gState.camera.pan(dx, dy, io.DisplaySize.y);
+        }
+        if (io.MouseWheel != 0.0f) gState.camera.zoom(io.MouseWheel);
+
+        if (!lb && !rb && !mb) haveLast = false;
+    }
+    lastX = mx; lastY = my; haveLast = true;
+}
+
+// ---------------------------------------------------------------------------
+// Minimal PNG writer (for the --screenshot verification mode)
+// ---------------------------------------------------------------------------
+bool writePng(const char* path, int w, int h, const std::vector<uint8_t>& rgbaBottomUp) {
+    // Raw image data: per-row filter byte 0 + RGBA pixels, top row first.
+    std::vector<uint8_t> raw;
+    raw.reserve(size_t(h) * (1 + size_t(w) * 4));
+    for (int y = h - 1; y >= 0; y--) {
+        raw.push_back(0);
+        const uint8_t* row = rgbaBottomUp.data() + size_t(y) * w * 4;
+        raw.insert(raw.end(), row, row + size_t(w) * 4);
+    }
+
+    uLong compLen = compressBound(raw.size());
+    std::vector<uint8_t> comp(compLen);
+    if (compress2(comp.data(), &compLen, raw.data(), raw.size(), 6) != Z_OK) return false;
+    comp.resize(compLen);
+
+    auto u32be = [](uint8_t* p, uint32_t v) {
+        p[0] = uint8_t(v >> 24); p[1] = uint8_t(v >> 16);
+        p[2] = uint8_t(v >> 8);  p[3] = uint8_t(v);
+    };
+
+    FILE* f = std::fopen(path, "wb");
+    if (!f) return false;
+    bool ok = true;
+
+    auto chunk = [&](const char* type, const std::vector<uint8_t>& data) {
+        uint8_t lenBuf[4];
+        u32be(lenBuf, uint32_t(data.size()));
+        std::fwrite(lenBuf, 1, 4, f);
+        std::fwrite(type, 1, 4, f);
+        if (!data.empty()) std::fwrite(data.data(), 1, data.size(), f);
+        uint32_t crc = crc32(0L, Z_NULL, 0);
+        crc = crc32(crc, reinterpret_cast<const Bytef*>(type), 4);
+        crc = crc32(crc, data.data(), uLong(data.size()));
+        uint8_t crcBuf[4];
+        u32be(crcBuf, crc);
+        std::fwrite(crcBuf, 1, 4, f);
+    };
+
+    const uint8_t sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+    if (std::fwrite(sig, 1, 8, f) != 8) ok = false;
+
+    if (ok) {
+        std::vector<uint8_t> ihdr(13);
+        u32be(ihdr.data(), uint32_t(w));
+        u32be(ihdr.data() + 4, uint32_t(h));
+        ihdr[8] = 8;   // bit depth
+        ihdr[9] = 6;   // color type RGBA
+        ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
+        chunk("IHDR", ihdr);
+        chunk("IDAT", comp);
+        chunk("IEND", {});
+    }
+    std::fclose(f);
+    return ok;
+}
+
+// ---------------------------------------------------------------------------
+// Main
+// ---------------------------------------------------------------------------
+int main(int argc, char** argv) {
+    // Arguments: [asset.xnb] [--screenshot out.png]
+    std::string assetArg;
+    std::string shotPath;
+    for (int i = 1; i < argc; i++) {
+        std::string a = argv[i];
+        if (a == "--screenshot" && i + 1 < argc) {
+            shotPath = argv[++i];
+        } else if (a.rfind("--", 0) != 0) {
+            assetArg = a;
+        }
+    }
+
+    if (!glfwInit()) {
+        std::fprintf(stderr, "glfwInit failed\n");
+        return 1;
+    }
+
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
+    glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+    glfwWindowHint(GLFW_SAMPLES, 4);
+
+    GLFWwindow* win = glfwCreateWindow(1280, 720, "CMZ Model Viewer", nullptr, nullptr);
+    if (!win) {
+        std::fprintf(stderr, "window creation failed\n");
+        glfwTerminate();
+        return 1;
+    }
+    glfwMakeContextCurrent(win);
+    glfwSwapInterval(1);
+
+    // ImGui setup
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    ImGui::StyleColorsDark();
+    ImGui_ImplGlfw_InitForOpenGL(win, true);
+    ImGui_ImplOpenGL3_Init("#version 330");
+
+    if (!initDebugOverlay()) return 1;
+    if (!gState.renderer.init()) {
+        std::fprintf(stderr, "renderer shader init failed\n");
+        return 1;
+    }
+
+    // Default browse directory: <game>/Content if we can find it.
+    fs::path content = findContentDir();
+    gState.browseDir = content.empty() ? fs::current_path().string() : content.string();
+
+    // Optional asset from the command line
+    if (!assetArg.empty()) loadAssetFile(fs::path(assetArg));
+
+    while (!glfwWindowShouldClose(win)) {
+        glfwPollEvents();
+
+        int fbw, fbh;
+        glfwGetFramebufferSize(win, &fbw, &fbh);
+        if (fbw <= 0 || fbh <= 0) continue;  // window not mapped yet
+        glViewport(0, 0, fbw, fbh);
+
+        // Start the ImGui frame first so its input queue is drained (io.MouseWheel)
+        // and io.WantCaptureMouse is current before we drive the camera.
+        ImGui_ImplOpenGL3_NewFrame();
+        ImGui_ImplGlfw_NewFrame();
+        ImGui::NewFrame();
+
+        handleInput(win);
+
+        gState.camera.aspect = fbh > 0 ? float(fbw) / float(fbh) : 1.0f;
+        gState.camera.update();
+        float view[16], proj[16], mvp[16];
+        gState.camera.viewMatrix(view);
+        gState.camera.projectionMatrix(proj);
+        // mvp = proj * view (column-major)
+        for (int i = 0; i < 4; i++)
+            for (int r = 0; r < 4; r++) {
+                float s = 0;
+                for (int k = 0; k < 4; k++) s += proj[k * 4 + r] * view[i * 4 + k];
+                mvp[i * 4 + r] = s;
+            }
+
+        glClearColor(0.09f, 0.09f, 0.11f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        glEnable(GL_DEPTH_TEST);
+
+        // Debug overlay
+        if (gState.showGrid || gState.showAxes) {
+            glUseProgram(gDebug.program);
+            glUniformMatrix4fv(gDebug.locMVP, 1, GL_FALSE, mvp);
+            glBindVertexArray(gDebug.vao);
+            // Grid lines first, axes last (axes are the final 6 vertices).
+            GLsizei gridCount = gState.showGrid ? GLsizei(gDebug.vertexCount - 6) : 0;
+            if (gridCount > 0) glDrawArrays(GL_LINES, 0, gridCount);
+            if (gState.showAxes) glDrawArrays(GL_LINES, gDebug.vertexCount - 6, 6);
+            glBindVertexArray(0);
+        }
+
+        // Loaded model
+        if (!gState.assetPath.empty() && !gState.gpuModel.parts.empty()) {
+            gState.renderer.draw(gState.gpuModel, mvp, gState.wireframe, gState.meshVisible);
+        }
+
+        // Screenshot mode: capture this frame (3D only, no UI) and exit.
+        if (!shotPath.empty()) {
+            glFinish();
+            std::vector<uint8_t> pixels(size_t(fbw) * size_t(fbh) * 4);
+            glReadPixels(0, 0, fbw, fbh, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+            if (writePng(shotPath.c_str(), fbw, fbh, pixels))
+                std::fprintf(stderr, "[viewer] wrote screenshot %s\n", shotPath.c_str());
+            else
+                std::fprintf(stderr, "[viewer] screenshot write FAILED\n");
+            break;
+        }
+
+        // F = frame the loaded asset (checked inside the frame so ImGui input
+        // state is current).
+        if (ImGui::IsKeyPressed(ImGuiKey_F) && !gState.assetPath.empty()) frameOnAsset();
+
+        drawUI(mvp);
+        ImGui::Render();
+        ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+
+        glfwSwapBuffers(win);
+    }
+
+    ImGui_ImplOpenGL3_Shutdown();
+    ImGui_ImplGlfw_Shutdown();
+    ImGui::DestroyContext();
+    gState.renderer.shutdown();
+    glfwDestroyWindow(win);
+    glfwTerminate();
+    return 0;
+}

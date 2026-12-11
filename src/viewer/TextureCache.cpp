@@ -84,6 +84,72 @@ std::vector<uint8_t> bgra4444ToRgba(const std::vector<uint8_t>& src) {
 
 }  // namespace
 
+// Uploads all mip levels of one face to `target` (GL_TEXTURE_2D or a cube
+// face). Returns false if any level fails (logs to stderr).
+bool uploadLevels(const std::string& key, SurfaceFormat format,
+                  const std::vector<Texture2DLevel>& levels, GLenum target,
+                  bool hasS3TC) {
+    const bool compressed = isCompressed(format);
+    if (compressed && !hasS3TC) {
+        std::fprintf(stderr, "[texcache] S3TC not available for compressed format\n");
+        return false;
+    }
+    for (size_t level = 0; level < levels.size(); level++) {
+        const auto& lvl = levels[level];
+        if (lvl.width <= 0 || lvl.height <= 0) {
+            std::fprintf(stderr, "[texcache] %s: level %zu has bad size %dx%d\n",
+                         key.c_str(), level, lvl.width, lvl.height);
+            return false;
+        }
+        if (compressed) {
+            size_t expect = compressedSize(format, lvl.width, lvl.height);
+            if (lvl.data.size() < expect) {
+                std::fprintf(stderr,
+                             "[texcache] %s level %zu: have %zu bytes, need %zu (fmt %d %dx%d)\n",
+                             key.c_str(), level, lvl.data.size(), expect, (int)format,
+                             lvl.width, lvl.height);
+                return false;
+            }
+            GLenum internal =
+                format == SurfaceFormat::Dxt1 ? GL_COMPRESSED_RGBA_S3TC_DXT1_EXT :
+                format == SurfaceFormat::Dxt3 ? GL_COMPRESSED_RGBA_S3TC_DXT3_EXT :
+                                                GL_COMPRESSED_RGBA_S3TC_DXT5_EXT;
+            glCompressedTexImage2D(target, GLint(level), internal, lvl.width, lvl.height,
+                                   0, GLsizei(expect), lvl.data.data());
+        } else {
+            // Uncompressed: convert to RGBA8 on the CPU.
+            std::vector<uint8_t> rgba;
+            switch (format) {
+                case SurfaceFormat::Color:
+                case SurfaceFormat::Bgra32:
+                case SurfaceFormat::Bgr32:
+                case SurfaceFormat::ColorSRgb:
+                case SurfaceFormat::Bgra32SRgb:
+                case SurfaceFormat::Bgr32SRgb:
+                    rgba = bgra32ToRgba(lvl.data, format != SurfaceFormat::Bgr32 &&
+                                                           format != SurfaceFormat::Bgr32SRgb);
+                    break;
+                case SurfaceFormat::Bgr565:
+                    rgba = bgr565ToRgba(lvl.data);
+                    break;
+                case SurfaceFormat::Bgra5551:
+                    rgba = bgra5551ToRgba(lvl.data);
+                    break;
+                case SurfaceFormat::Bgra4444:
+                    rgba = bgra4444ToRgba(lvl.data);
+                    break;
+                default:
+                    std::fprintf(stderr, "[texcache] %s: unsupported format %d\n",
+                                 key.c_str(), (int)format);
+                    return false;
+            }
+            glTexImage2D(target, GLint(level), GL_RGBA8, lvl.width, lvl.height, 0,
+                         GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+        }
+    }
+    return true;
+}
+
 bool TextureCache::s3tc() {
     if (queried_) return s3tcSupported_;
     queried_ = true;
@@ -147,59 +213,61 @@ GLuint TextureCache::getOrCreate(const std::string& key, const Texture2D& tex) {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, GLint(tex.levels.size() - 1));
     }
 
-    bool ok = true;
-    for (size_t level = 0; level < tex.levels.size() && ok; level++) {
-        const auto& lvl = tex.levels[level];
-        if (lvl.width <= 0 || lvl.height <= 0) { ok = false; break; }
-
-        if (compressed) {
-            size_t expect = compressedSize(tex.format, lvl.width, lvl.height);
-            if (lvl.data.size() < expect) {
-                std::fprintf(stderr,
-                             "[texcache] %s level %d: have %zu bytes, need %zu (fmt %d %dx%d)\n",
-                             key.c_str(), (int)level, lvl.data.size(), expect, (int)tex.format,
-                             lvl.width, lvl.height);
-                ok = false; break;
-            }
-            GLenum internal =
-                tex.format == SurfaceFormat::Dxt1 ? GL_COMPRESSED_RGBA_S3TC_DXT1_EXT :
-                tex.format == SurfaceFormat::Dxt3 ? GL_COMPRESSED_RGBA_S3TC_DXT3_EXT :
-                                                    GL_COMPRESSED_RGBA_S3TC_DXT5_EXT;
-            glCompressedTexImage2D(GL_TEXTURE_2D, GLint(level), internal, lvl.width, lvl.height,
-                                   0, GLsizei(expect), lvl.data.data());
-        } else {
-            // Uncompressed: convert to RGBA8 on the CPU.
-            std::vector<uint8_t> rgba;
-            switch (tex.format) {
-                case SurfaceFormat::Color:
-                case SurfaceFormat::Bgra32:
-                case SurfaceFormat::Bgr32:
-                case SurfaceFormat::ColorSRgb:
-                case SurfaceFormat::Bgra32SRgb:
-                case SurfaceFormat::Bgr32SRgb:
-                    rgba = bgra32ToRgba(lvl.data, tex.format != SurfaceFormat::Bgr32 &&
-                                                           tex.format != SurfaceFormat::Bgr32SRgb);
-                    break;
-                case SurfaceFormat::Bgr565:
-                    rgba = bgr565ToRgba(lvl.data);
-                    break;
-                case SurfaceFormat::Bgra5551:
-                    rgba = bgra5551ToRgba(lvl.data);
-                    break;
-                case SurfaceFormat::Bgra4444:
-                    rgba = bgra4444ToRgba(lvl.data);
-                    break;
-                default:
-                    ok = false;
-                    break;
-            }
-            if (!ok) break;
-            glTexImage2D(GL_TEXTURE_2D, GLint(level), GL_RGBA8, lvl.width, lvl.height, 0,
-                         GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
-        }
-    }
+    bool ok = uploadLevels(key, tex.format, tex.levels, GL_TEXTURE_2D, true);
 
     glBindTexture(GL_TEXTURE_2D, 0);
+
+    if (!ok) {
+        glDeleteTextures(1, &id);
+        return 0;
+    }
+
+    cache_.emplace(key, id);
+    return id;
+}
+
+GLuint TextureCache::getOrCreateCube(const std::string& key, const TextureCube& tex) {
+    auto it = cache_.find(key);
+    if (it != cache_.end()) return it->second;
+
+    if (tex.levels <= 0 || tex.size <= 0 || tex.faces.size() != size_t(tex.levels) * 6) {
+        std::fprintf(stderr,
+                     "[texcache] %s: unusable cube (%d levels, size %d, %zu faces)\n",
+                     key.c_str(), tex.levels, tex.size, tex.faces.size());
+        return 0;
+    }
+    if (isCompressed(tex.format) && !s3tc()) {
+        std::fprintf(stderr, "[texcache] S3TC not available for compressed cube format\n");
+        return 0;
+    }
+
+    GLuint id = 0;
+    glGenTextures(1, &id);
+    if (!id) return 0;
+    glBindTexture(GL_TEXTURE_CUBE_MAP, id);
+
+    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER,
+                    tex.levels > 1 ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+    if (tex.levels > 1) {
+        glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_BASE_LEVEL, 0);
+        glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAX_LEVEL, GLint(tex.levels - 1));
+    }
+
+    bool ok = true;
+    for (int face = 0; face < 6 && ok; face++) {
+        // XNA face order matches GL's: +X, -X, +Y, -Y, +Z, -Z.
+        GLenum target = GLenum(GL_TEXTURE_CUBE_MAP_POSITIVE_X + face);
+        std::vector<Texture2DLevel> faceLevels(size_t(tex.levels));
+        for (int level = 0; level < tex.levels; level++)
+            faceLevels[size_t(level)] = tex.face(face, level);
+        if (!uploadLevels(key, tex.format, faceLevels, target, true)) ok = false;
+    }
+
+    glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
 
     if (!ok) {
         glDeleteTextures(1, &id);

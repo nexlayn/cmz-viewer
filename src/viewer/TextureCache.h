@@ -20,6 +20,11 @@ public:
     // Returns 0 if the format is unsupported / upload fails.
     GLuint getOrCreate(const std::string& key, const Texture2D& tex);
 
+    // Uploads a parsed XNA TextureCube as an OpenGL cubemap (skyboxes etc.).
+    // Face order in the asset matches GL's (positive X, negative X, ...).
+    // Returns 0 on failure. Cached under `key`.
+    GLuint getOrCreateCube(const std::string& key, const TextureCube& tex);
+
     // Delete every cached texture and reset.
     void clear();
 

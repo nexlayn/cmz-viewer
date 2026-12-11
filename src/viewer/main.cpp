@@ -14,6 +14,7 @@
 #include "parsing/ModelLoader.h"
 #include "viewer/Camera.h"
 #include "viewer/ModelRenderer.h"
+#include "viewer/Skybox.h"
 #include "viewer/SkinnedAnimator.h"
 #include "viewer/TextureCache.h"
 
@@ -23,6 +24,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <string>
 #include <unordered_map>
@@ -52,6 +54,9 @@ struct ViewerState {
     cmz::TextureCache texCache;
     cmz::ModelRenderer renderer;
     cmz::GpuModel gpuModel;
+
+    // Skybox (original TextureCube sky assets, when available)
+    cmz::Skybox skybox;
 
     // Animation playback (skinned models only)
     cmz::SkinnedAnimator animator;
@@ -466,11 +471,38 @@ void drawAnimationPanel() {
     ImGui::End();
 }
 
+void drawRenderingPanel() {
+    ImGui::Begin("Rendering");
+
+    // Skybox selection (original TextureCube assets from Content/Textures/Skys).
+    if (gState.skybox.names().empty()) {
+        ImGui::TextDisabled("No skybox assets found.");
+    } else {
+        const char* preview = gState.skybox.valid()
+                                  ? gState.skybox.names()[size_t(gState.skybox.selected())].c_str()
+                                  : "None";
+        if (ImGui::BeginCombo("Skybox", preview)) {
+            if (ImGui::Selectable("None", gState.skybox.selected() < 0))
+                gState.skybox.setSelected(-1);
+            for (size_t i = 0; i < gState.skybox.names().size(); i++) {
+                bool selected = (int(i) == gState.skybox.selected());
+                if (ImGui::Selectable(gState.skybox.names()[i].c_str(), selected))
+                    gState.skybox.setSelected(int(i));
+                if (selected) ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+    }
+
+    ImGui::End();
+}
+
 void drawUI(const float mvp[16]) {
     drawBrowserPanel();
     drawStatsPanel();
     drawOptionsPanel();
     drawAnimationPanel();
+    drawRenderingPanel();
 }
 
 // ---------------------------------------------------------------------------
@@ -623,6 +655,26 @@ int main(int argc, char** argv) {
     fs::path content = findContentDir();
     gState.browseDir = content.empty() ? fs::current_path().string() : content.string();
 
+    // Skyboxes from the game's original assets (Content/Textures/Skys).
+    if (!content.empty()) {
+        gState.skybox.init();
+        gState.skybox.loadFromDirectory((content / "Textures" / "Skys").string(),
+                                        gState.texCache);
+    }
+    // Diagnostic: CMZ_SKYBOX=<name|index> selects a skybox deterministically;
+    // CMZ_SKYBOX=off disables it.
+    if (const char* skyArg = std::getenv("CMZ_SKYBOX")) {
+        std::string s = skyArg;
+        if (s == "off") {
+            gState.skybox.setSelected(-1);
+        } else if (!s.empty() && std::all_of(s.begin(), s.end(), ::isdigit)) {
+            gState.skybox.setSelected(std::stoi(s));
+        } else {
+            for (size_t i = 0; i < gState.skybox.names().size(); i++)
+                if (gState.skybox.names()[i] == s) gState.skybox.setSelected(int(i));
+        }
+    }
+
     // Optional asset from the command line
     if (!assetArg.empty()) loadAssetFile(fs::path(assetArg));
 
@@ -658,6 +710,14 @@ int main(int argc, char** argv) {
         glClearColor(0.09f, 0.09f, 0.11f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         glEnable(GL_DEPTH_TEST);
+
+        // Skybox background (original game sky assets, when available).
+        if (gState.skybox.valid()) {
+            float viewRot[16];
+            std::memcpy(viewRot, view, 16 * sizeof(float));
+            viewRot[12] = viewRot[13] = viewRot[14] = 0.0f;  // rotation only
+            gState.skybox.draw(viewRot, proj);
+        }
 
         // Debug overlay
         if (gState.showGrid || gState.showAxes) {
@@ -732,6 +792,7 @@ int main(int argc, char** argv) {
     ImGui_ImplOpenGL3_Shutdown();
     ImGui_ImplGlfw_Shutdown();
     ImGui::DestroyContext();
+    gState.skybox.shutdown();
     gState.renderer.shutdown();
     glfwDestroyWindow(win);
     glfwTerminate();

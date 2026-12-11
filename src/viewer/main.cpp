@@ -14,6 +14,7 @@
 #include "parsing/ModelLoader.h"
 #include "viewer/Camera.h"
 #include "viewer/ModelRenderer.h"
+#include "viewer/ShadowMap.h"
 #include "viewer/Skybox.h"
 #include "viewer/SkinnedAnimator.h"
 #include "viewer/TextureCache.h"
@@ -57,6 +58,10 @@ struct ViewerState {
 
     // Skybox (original TextureCube sky assets, when available)
     cmz::Skybox skybox;
+
+    // Directional shadow mapping (depth pass + PCF in the main shader)
+    cmz::ShadowMap shadows;
+    bool shadowFitPending = false;  // refit frustum after load / light change
 
     // Per-frame lighting/shading state (UI-controlled; see Rendering panel)
     cmz::RenderSettings render;
@@ -157,6 +162,9 @@ void rebuildGpuModel() {
     if (gState.asset.model) {
         gState.renderer.build(gState.gpuModel, gState.asset, gState.textureIndex, gState.texCache);
         gState.animator.setup(*gState.asset.model);
+        // The shadow frustum is fitted from the *current pose*, which only
+        // exists after the first skin update — defer to the render loop.
+        gState.shadowFitPending = true;
     }
 }
 
@@ -497,6 +505,18 @@ void drawRenderingPanel() {
         }
     }
 
+    // Shadow mapping (directional light, PCF-filtered depth map).
+    {
+        bool sh = gState.shadows.enabled();
+        if (ImGui::Checkbox("Shadows", &sh)) gState.shadows.setEnabled(sh);
+        if (gState.shadows.enabled()) {
+            int res = gState.shadows.resolution();
+            if (ImGui::SliderInt("Shadow res", &res, 256, 4096, "%d"))
+                gState.shadows.setResolution(res);
+        }
+        ImGui::TextDisabled("PCF-filtered depth map, fitted to the model");
+    }
+
     ImGui::End();
 }
 
@@ -657,6 +677,11 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "renderer shader init failed\n");
         return 1;
     }
+    if (!gState.shadows.init()) {
+        // Not fatal: render without shadows.
+        std::fprintf(stderr, "[shadow] init failed; shadows disabled\n");
+        gState.shadows.setEnabled(false);
+    }
 
     // Default browse directory: <game>/Content if we can find it.
     fs::path content = findContentDir();
@@ -689,6 +714,16 @@ int main(int argc, char** argv) {
     if (const char* nv = std::getenv("CMZ_NORMAL_VIZ")) {
         std::string s = nv;
         gState.render.normalMapViz = !(s == "off" || s == "0" || s == "false");
+    }
+    // Shadow diagnostics: CMZ_SHADOWS=off disables; CMZ_SHADOW_RES=<n> sets
+    // the depth-map resolution.
+    if (const char* sh = std::getenv("CMZ_SHADOWS")) {
+        std::string s = sh;
+        if (s == "off" || s == "0" || s == "false") gState.shadows.setEnabled(false);
+    }
+    if (const char* shRes = std::getenv("CMZ_SHADOW_RES")) {
+        int res = std::atoi(shRes);
+        if (res > 0) gState.shadows.setResolution(res);
     }
 
     // Optional asset from the command line
@@ -760,8 +795,23 @@ int main(int argc, char** argv) {
 
         // Loaded model
         if (!gState.assetPath.empty() && !gState.gpuModel.parts.empty()) {
+            // Shadow frustum is fitted from the current pose; the pose only
+            // exists after the first skin update above.
+            if (gState.shadowFitPending) {
+                gState.shadows.fitToModel(gState.gpuModel, gState.render.lightDir);
+                gState.shadowFitPending = false;
+            }
             gState.render.camPos = {gState.camera.eye[0], gState.camera.eye[1],
                                     gState.camera.eye[2]};
+            if (gState.shadows.enabled() && gState.render.pbr) {
+                gState.shadows.renderDepth(gState.gpuModel);
+                gState.render.shadowTex = gState.shadows.texture();
+                std::memcpy(gState.render.shadowMatrix, gState.shadows.lightSpaceMatrix(),
+                            16 * sizeof(float));
+                gState.render.shadowTexel = gState.shadows.texelSize();
+            } else {
+                gState.render.shadowTex = 0;
+            }
             gState.renderer.draw(gState.gpuModel, mvp, gState.wireframe, gState.meshVisible,
                                  gState.render);
         }
@@ -812,6 +862,7 @@ int main(int argc, char** argv) {
     ImGui_ImplGlfw_Shutdown();
     ImGui::DestroyContext();
     gState.skybox.shutdown();
+    gState.shadows.shutdown();
     gState.renderer.shutdown();
     glfwDestroyWindow(win);
     glfwTerminate();

@@ -82,6 +82,13 @@ struct RenderSettings {
     float ambientIntensity = 0.4f;
     Vec3 camPos{0, 0, 0};          // world-space camera position (for specular)
     bool normalMapViz = false;     // debug: output the decoded normal as color
+
+    // Shadow mapping state (filled by the viewer from the ShadowMap object;
+    // shadowTex == 0 disables shadows for this frame). Shadows only affect
+    // the PBR path; the legacy path stays pixel-identical to the original.
+    GLuint shadowTex = 0;
+    float shadowMatrix[16] = {};   // light-space ortho * view
+    float shadowTexel = 1.0f / 1024.0f;
 };
 
 class ModelRenderer {
@@ -132,6 +139,10 @@ private:
     GLint locSpecularStrength_ = -1;
     GLint locBumpScale_ = -1;
     GLint locNormalViz_ = -1;
+    GLint locShadowMap_ = -1;
+    GLint locShadowEnabled_ = -1;
+    GLint locShadowTexel_ = -1;
+    GLint locShadowMat_ = -1;
 };
 
 }  // namespace cmz

@@ -21,17 +21,20 @@ layout(location = 2) in vec2 aUV;
 layout(location = 3) in vec4 aColor;
 
 uniform mat4 uMVP;
+uniform mat4 uShadowMat;
 
 out vec3 vNormal;
 out vec3 vWorldPos;
 out vec2 vUV;
 out vec4 vColor;
+out vec4 vLightPos;
 
 void main() {
     vNormal = aNormal;
     vWorldPos = aPos;  // models are drawn directly in world space
     vUV = aUV;
     vColor = aColor;
+    vLightPos = uShadowMat * vec4(aPos, 1.0);
     gl_Position = uMVP * vec4(aPos, 1.0);
 }
 )GLSL";
@@ -45,12 +48,16 @@ in vec3 vNormal;
 in vec3 vWorldPos;
 in vec2 vUV;
 in vec4 vColor;
+in vec4 vLightPos;
 
 uniform sampler2D uTex;
 uniform sampler2D uNormalMap;
+uniform sampler2D uShadowMap;
 uniform bool uUseTex;
 uniform bool uUseVColor;
 uniform bool uUseNormalMap;
+uniform bool uShadowEnabled;
+uniform float uShadowTexel;
 uniform vec4 uDiffuse;
 
 uniform vec3 uCamPos;
@@ -93,6 +100,23 @@ float geometrySmith(float NdotV, float NdotL, float roughness) {
 // Schlick-Fresnel reflectance.
 vec3 fresnelSchlick(float cosTheta, vec3 F0) {
     return F0 + (1.0 - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+}
+
+// 3x3 PCF over the shadow depth map. Returns 1.0 when unshadowed.
+float shadowFactor(vec3 N, vec3 L) {
+    if (!uShadowEnabled) return 1.0;
+    vec3 pc = vLightPos.xyz / max(vLightPos.w, 1e-6) * 0.5 + 0.5;
+    if (pc.z <= 0.0 || pc.z >= 1.0) return 1.0;  // outside the light frustum
+    // Slope-scaled bias: more offset where the surface faces the light.
+    float bias = max(0.0025 * (1.0 - dot(N, L)), 0.0008);
+    float sum = 0.0;
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            float d = texture(uShadowMap, pc.xy + vec2(float(x), float(y)) * uShadowTexel).r;
+            sum += (pc.z - bias > d) ? 0.0 : 1.0;
+        }
+    }
+    return sum / 9.0;
 }
 
 void main() {
@@ -151,6 +175,7 @@ void main() {
 
     vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
     vec3 direct = (kD * albedo / PI + specular) * uLightColor * uLightIntensity * NdotL;
+    direct *= shadowFactor(N, L);  // shadows only block the direct term
 
     // Ambient: diffuse irradiance approximation plus a Fresnel-weighted
     // ambient specular term (cheap environment approximation, not IBL).
@@ -284,6 +309,10 @@ bool ModelRenderer::init() {
     locSpecularStrength_ = glGetUniformLocation(program_, "uSpecularStrength");
     locBumpScale_ = glGetUniformLocation(program_, "uBumpScale");
     locNormalViz_ = glGetUniformLocation(program_, "uNormalViz");
+    locShadowMap_ = glGetUniformLocation(program_, "uShadowMap");
+    locShadowEnabled_ = glGetUniformLocation(program_, "uShadowEnabled");
+    locShadowTexel_ = glGetUniformLocation(program_, "uShadowTexel");
+    locShadowMat_ = glGetUniformLocation(program_, "uShadowMat");
     return true;
 }
 
@@ -702,6 +731,10 @@ void ModelRenderer::draw(const GpuModel& model, const float mvp[16], bool wirefr
 
     glUseProgram(program_);
     glUniformMatrix4fv(locMVP_, 1, GL_FALSE, mvp);
+    glUniformMatrix4fv(locShadowMat_, 1, GL_FALSE, settings.shadowMatrix);
+    glUniform1i(locShadowMap_, 2);  // depth texture bound to unit 2
+    glUniform1i(locShadowEnabled_, settings.shadowTex != 0 ? 1 : 0);
+    glUniform1f(locShadowTexel_, settings.shadowTexel);
     glUniform3f(locLightDir_, settings.lightDir.x, settings.lightDir.y, settings.lightDir.z);
     glUniform3f(locLightColor_, settings.lightColor.x, settings.lightColor.y, settings.lightColor.z);
     glUniform1f(locLightIntensity_, settings.lightIntensity);
@@ -712,12 +745,20 @@ void ModelRenderer::draw(const GpuModel& model, const float mvp[16], bool wirefr
     glUniform1i(locPBR_, settings.pbr ? 1 : 0);
     glUniform1i(locNormalViz_, settings.normalMapViz ? 1 : 0);
 
-    // Sampler bindings: unit 0 = diffuse, unit 1 = normal map (set once).
+    // Sampler bindings: unit 0 = diffuse, unit 1 = normal map, unit 2 =
+    // shadow depth map.
     glActiveTexture(GL_TEXTURE0);
     glUniform1i(locTex_, 0);
     glActiveTexture(GL_TEXTURE1);
     glUniform1i(locNormalMap_, 1);
-    glActiveTexture(GL_TEXTURE0);
+    if (settings.shadowTex) {
+        glActiveTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_2D, settings.shadowTex);
+        glUniform1i(locShadowMap_, 2);
+        glActiveTexture(GL_TEXTURE0);
+    } else {
+        glActiveTexture(GL_TEXTURE0);
+    }
 
     if (wireframe) glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
 

@@ -4,6 +4,13 @@
 // once per shared buffer); each mesh part gets its own VAO referencing the
 // shared buffers plus its index sub-range. Textures are resolved from each
 // part's DNAEffect "DiffuseTexture" parameter and uploaded via TextureCache.
+//
+// Shading supports two paths selected per-frame by RenderSettings::pbr:
+//   - PBR: metallic-roughness Cook-Torrance (GGX + Smith + Schlick) with
+//     optional normal map, using only the material channels the original
+//     assets actually provide (see MaterialParams below).
+//   - Legacy: the original simple half-Lambert path, kept as a fallback so
+//     the viewer's previous appearance remains reproducible.
 #pragma once
 
 #include <GL/glcorearb.h>
@@ -16,6 +23,17 @@
 
 namespace cmz {
 
+// Per-material PBR parameters extracted from the original asset data.
+// Only channels that exist in the XNB are populated; everything else keeps
+// its neutral default (we never fabricate a channel the format lacks).
+struct MaterialParams {
+    float metallic = 0.0f;        // DNAEffect "Metallic" (absent -> dielectric)
+    float roughness = 0.6f;       // no roughness channel exists in the format
+    Vec3 emissive{0, 0, 0};       // DNAEffect "EmissiveColor" * w (w=0 -> none)
+    float specularStrength = 1.0f;  // DNAEffect "specStr" (scales the spec lobe)
+    float bumpScale = 1.0f;       // DNAEffect "Bump" (normal-map strength)
+};
+
 // One drawable mesh part.
 struct GpuMeshPart {
     GLuint vao = 0;
@@ -23,10 +41,13 @@ struct GpuMeshPart {
     size_t indexByteOffset = 0;   // byte offset into the shared EBO
     GLsizei indexCount = 0;
     GLuint texture = 0;           // diffuse texture (0 = untextured)
+    GLuint normalMap = 0;         // normal map texture (0 = none)
     Vec4 diffuseColor{1, 1, 1, 1};
     bool useVertexColor = false;
     bool hasNormal = false;
     int32_t meshIndex = -1;       // owning mesh (for visibility toggles)
+
+    MaterialParams mat;           // PBR material parameters
 
     // --- skinned parts (CPU skinning; see SkinnedAnimator) ---
     bool skinned = false;
@@ -49,6 +70,20 @@ struct GpuModel {
     std::vector<GLuint> ownedBuffers;  // VBOs/EBOs deleted by clear()
 };
 
+// Per-frame lighting + shading state, owned by the viewer UI.
+struct RenderSettings {
+    bool pbr = true;               // false -> legacy half-Lambert path
+    Vec3 lightDir{0.4f, 0.85f, 0.45f};  // direction TOWARD the light (world)
+    Vec3 lightColor{1, 1, 1};
+    // Default compensates the BRDF's 1/PI energy normalization so that the
+    // PBR path's default exposure roughly matches the legacy look.
+    float lightIntensity = 3.0f;
+    Vec3 ambientColor{0.45f, 0.5f, 0.6f};
+    float ambientIntensity = 0.4f;
+    Vec3 camPos{0, 0, 0};          // world-space camera position (for specular)
+    bool normalMapViz = false;     // debug: output the decoded normal as color
+};
+
 class ModelRenderer {
 public:
     // Compiles the draw shader. Returns false on failure (logs to stderr).
@@ -69,10 +104,11 @@ public:
     // frame; no-op when the model has no skinned parts.
     void updateSkinned(GpuModel& model, const std::vector<Mat4>& skinMats);
 
-    // Draws all parts. `meshVisibility` may be empty (draw everything);
-    // otherwise parts whose mesh is marked false are skipped.
+    // Draws all parts with the given lighting/shading settings.
+    // `meshVisibility` may be empty (draw everything); otherwise parts whose
+    // mesh is marked false are skipped.
     void draw(const GpuModel& model, const float mvp[16], bool wireframe,
-              const std::vector<bool>& meshVisibility);
+              const std::vector<bool>& meshVisibility, const RenderSettings& settings);
 
 private:
     GLuint program_ = 0;
@@ -80,8 +116,22 @@ private:
     GLint locUseTex_ = -1;
     GLint locUseVColor_ = -1;
     GLint locTex_ = -1;
+    GLint locNormalMap_ = -1;
+    GLint locUseNormalMap_ = -1;
     GLint locDiffuse_ = -1;
+    GLint locCamPos_ = -1;
     GLint locLightDir_ = -1;
+    GLint locLightColor_ = -1;
+    GLint locLightIntensity_ = -1;
+    GLint locAmbientColor_ = -1;
+    GLint locAmbientIntensity_ = -1;
+    GLint locPBR_ = -1;
+    GLint locMetallic_ = -1;
+    GLint locRoughness_ = -1;
+    GLint locEmissive_ = -1;
+    GLint locSpecularStrength_ = -1;
+    GLint locBumpScale_ = -1;
+    GLint locNormalViz_ = -1;
 };
 
 }  // namespace cmz

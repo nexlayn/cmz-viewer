@@ -157,6 +157,30 @@ void Skybox::loadFromDirectory(const std::string& dir, TextureCache& texCache) {
     }
     if (!names_.empty()) selected_ = 0;
     std::fprintf(stderr, "[skybox] loaded %d skybox(es) from %s\n", loaded, dir.c_str());
+
+    // Debug: CMZ_SOLID_SKY=<RRGGBB> adds a synthetic solid-color cube so the
+    // render path can be verified independently of texture decoding.
+    if (const char* solid = std::getenv("CMZ_SOLID_SKY")) {
+        unsigned v = 0;
+        if (std::sscanf(solid, "%x", &v) == 1) {
+            uint8_t px[4] = {uint8_t((v >> 16) & 0xFF), uint8_t((v >> 8) & 0xFF),
+                             uint8_t(v & 0xFF), 255};
+            GLuint id = 0;
+            glGenTextures(1, &id);
+            glBindTexture(GL_TEXTURE_CUBE_MAP, id);
+            for (int face = 0; face < 6; face++)
+                glTexImage2D(GLenum(GL_TEXTURE_CUBE_MAP_POSITIVE_X + face), 0, GL_RGBA8, 1, 1,
+                             0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+            glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
+            names_.push_back("solid");
+            cubeIds_.push_back(id);
+            assets_.emplace_back();  // keep index alignment; no parsed asset needed
+            selected_ = (int)names_.size() - 1;
+            std::fprintf(stderr, "[skybox] added solid debug sky %06x\n", v);
+        }
+    }
 }
 
 void Skybox::draw(const float viewRot[16], const float proj[16]) {

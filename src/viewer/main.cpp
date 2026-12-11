@@ -58,6 +58,9 @@ struct ViewerState {
     // Skybox (original TextureCube sky assets, when available)
     cmz::Skybox skybox;
 
+    // Per-frame lighting/shading state (UI-controlled; see Rendering panel)
+    cmz::RenderSettings render;
+
     // Animation playback (skinned models only)
     cmz::SkinnedAnimator animator;
 
@@ -566,10 +569,14 @@ bool writePng(const char* path, int w, int h, const std::vector<uint8_t>& rgbaBo
         u32be(lenBuf, uint32_t(data.size()));
         std::fwrite(lenBuf, 1, 4, f);
         std::fwrite(type, 1, 4, f);
-        if (!data.empty()) std::fwrite(data.data(), 1, data.size(), f);
         uint32_t crc = crc32(0L, Z_NULL, 0);
         crc = crc32(crc, reinterpret_cast<const Bytef*>(type), 4);
-        crc = crc32(crc, data.data(), uLong(data.size()));
+        if (!data.empty()) {
+            std::fwrite(data.data(), 1, data.size(), f);
+            // Note: zlib's crc32 must not be called with a NULL buffer even
+            // for len 0 (it would clobber the accumulator), hence the guard.
+            crc = crc32(crc, data.data(), uLong(data.size()));
+        }
         uint8_t crcBuf[4];
         u32be(crcBuf, crc);
         std::fwrite(crcBuf, 1, 4, f);
@@ -674,6 +681,15 @@ int main(int argc, char** argv) {
                 if (gState.skybox.names()[i] == s) gState.skybox.setSelected(int(i));
         }
     }
+    // Diagnostic overrides for shading state (CMZ_PBR=off, CMZ_NORMAL_VIZ=1).
+    if (const char* pbrArg = std::getenv("CMZ_PBR")) {
+        std::string s = pbrArg;
+        gState.render.pbr = !(s == "off" || s == "0" || s == "false");
+    }
+    if (const char* nv = std::getenv("CMZ_NORMAL_VIZ")) {
+        std::string s = nv;
+        gState.render.normalMapViz = !(s == "off" || s == "0" || s == "false");
+    }
 
     // Optional asset from the command line
     if (!assetArg.empty()) loadAssetFile(fs::path(assetArg));
@@ -744,7 +760,10 @@ int main(int argc, char** argv) {
 
         // Loaded model
         if (!gState.assetPath.empty() && !gState.gpuModel.parts.empty()) {
-            gState.renderer.draw(gState.gpuModel, mvp, gState.wireframe, gState.meshVisible);
+            gState.render.camPos = {gState.camera.eye[0], gState.camera.eye[1],
+                                    gState.camera.eye[2]};
+            gState.renderer.draw(gState.gpuModel, mvp, gState.wireframe, gState.meshVisible,
+                                 gState.render);
         }
 
         // Screenshot mode: capture this frame (3D only, no UI) and exit.

@@ -23,37 +23,143 @@ layout(location = 3) in vec4 aColor;
 uniform mat4 uMVP;
 
 out vec3 vNormal;
+out vec3 vWorldPos;
 out vec2 vUV;
 out vec4 vColor;
 
 void main() {
     vNormal = aNormal;
+    vWorldPos = aPos;  // models are drawn directly in world space
     vUV = aUV;
     vColor = aColor;
     gl_Position = uMVP * vec4(aPos, 1.0);
 }
 )GLSL";
 
+// Metallic-roughness PBR (Cook-Torrance: GGX distribution, Smith geometry,
+// Schlick Fresnel) with a legacy half-Lambert fallback path selected by
+// uPBR. Only material channels that exist in the original XNB assets are
+// bound; missing maps fall back to neutral defaults in the C++ code.
 const char* kFragmentShader = R"GLSL(#version 330 core
 in vec3 vNormal;
+in vec3 vWorldPos;
 in vec2 vUV;
 in vec4 vColor;
 
 uniform sampler2D uTex;
+uniform sampler2D uNormalMap;
 uniform bool uUseTex;
 uniform bool uUseVColor;
+uniform bool uUseNormalMap;
 uniform vec4 uDiffuse;
+
+uniform vec3 uCamPos;
 uniform vec3 uLightDir;
+uniform vec3 uLightColor;
+uniform float uLightIntensity;
+uniform vec3 uAmbientColor;
+uniform float uAmbientIntensity;
+
+uniform bool uPBR;
+uniform float uMetallic;
+uniform float uRoughness;
+uniform vec3 uEmissive;
+uniform float uSpecularStrength;
+uniform float uBumpScale;
+uniform bool uNormalViz;
 
 out vec4 FragColor;
+
+const float PI = 3.14159265359;
+
+// GGX / Trowbridge-Reitz normal distribution function.
+float distributionGGX(vec3 N, vec3 H, float roughness) {
+    float a = roughness * roughness;
+    float a2 = a * a;
+    float NdotH = max(dot(N, H), 0.0);
+    float denom = (NdotH * NdotH) * (a2 - 1.0) + 1.0;
+    return a2 / max(PI * denom * denom, 1e-7);
+}
+
+// Smith height-correlated geometry (visibility) term.
+float geometrySmith(float NdotV, float NdotL, float roughness) {
+    float r = roughness + 1.0;
+    float k = (r * r) / 8.0;
+    float gv = NdotV / (NdotV * (1.0 - k) + k);
+    float gl = NdotL / (NdotL * (1.0 - k) + k);
+    return gv * gl;
+}
+
+// Schlick-Fresnel reflectance.
+vec3 fresnelSchlick(float cosTheta, vec3 F0) {
+    return F0 + (1.0 - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+}
 
 void main() {
     vec4 base = uDiffuse;
     if (uUseTex) base *= texture(uTex, vUV);
     if (uUseVColor) base *= vColor;
-    float ndl = max(dot(normalize(vNormal), normalize(uLightDir)), 0.0);
-    vec3 lit = base.rgb * (0.4 + 0.6 * ndl);
-    FragColor = vec4(lit, base.a);
+
+    // Geometric normal, optionally perturbed by the normal map using a
+    // derivative-based tangent frame (no tangent attribute is required).
+    vec3 N = normalize(vNormal);
+    if (uUseNormalMap) {
+        vec3 dp1 = dFdx(vWorldPos);
+        vec3 dp2 = dFdy(vWorldPos);
+        vec2 duv1 = dFdx(vUV);
+        vec2 duv2 = dFdy(vUV);
+        vec3 dp2perp = cross(dp2, N);
+        vec3 dp1perp = cross(N, dp1);
+        vec3 T = dp2perp * duv1.x + dp1perp * duv2.x;
+        vec3 B = dp2perp * duv1.y + dp1perp * duv2.y;
+        float invmax = inversesqrt(max(dot(T, T), dot(B, B)));
+        T *= invmax;
+        B *= invmax;
+        vec3 nt = texture(uNormalMap, vUV).xyz * 2.0 - 1.0;
+        vec3 mapped = normalize(T * nt.x + B * nt.y + N * nt.z);
+        N = normalize(mix(N, mapped, clamp(uBumpScale, 0.0, 1.0)));
+    }
+    if (uNormalViz) {
+        FragColor = vec4(N * 0.5 + 0.5, base.a);
+        return;
+    }
+
+    vec3 L = normalize(uLightDir);
+    vec3 V = normalize(uCamPos - vWorldPos);
+    float NdotL = max(dot(N, L), 0.0);
+
+    if (!uPBR) {
+        // Legacy path: identical to the pre-PBR renderer.
+        vec3 lit = base.rgb * (0.4 + 0.6 * NdotL);
+        FragColor = vec4(lit, base.a);
+        return;
+    }
+
+    // --- Metallic-roughness PBR ---
+    vec3 H = normalize(V + L);
+    vec3 albedo = base.rgb;
+    float metallic = clamp(uMetallic, 0.0, 1.0);
+    float roughness = clamp(uRoughness, 0.045, 1.0);
+
+    vec3 F0 = mix(vec3(0.04), albedo, metallic);
+    float D = distributionGGX(N, H, roughness);
+    float G = geometrySmith(max(dot(N, V), 1e-4), NdotL, roughness);
+    vec3 F = fresnelSchlick(max(dot(H, V), 0.0), F0);
+
+    vec3 specular = (D * G * F) / max(4.0 * max(dot(N, V), 1e-4) * NdotL, 1e-4);
+    specular *= uSpecularStrength;  // original material's specular strength
+
+    vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
+    vec3 direct = (kD * albedo / PI + specular) * uLightColor * uLightIntensity * NdotL;
+
+    // Ambient: diffuse irradiance approximation plus a Fresnel-weighted
+    // ambient specular term (cheap environment approximation, not IBL).
+    vec3 ambient = uAmbientColor * uAmbientIntensity;
+    vec3 ambientDiffuse = kD * albedo * ambient;
+    vec3 ambientSpec = F * ambient * (1.0 - 0.5 * roughness);
+
+    vec3 color = direct + ambientDiffuse + ambientSpec + uEmissive;
+    FragColor = vec4(color, base.a);
 }
 )GLSL";
 
@@ -162,8 +268,22 @@ bool ModelRenderer::init() {
     locUseTex_ = glGetUniformLocation(program_, "uUseTex");
     locUseVColor_ = glGetUniformLocation(program_, "uUseVColor");
     locTex_ = glGetUniformLocation(program_, "uTex");
+    locNormalMap_ = glGetUniformLocation(program_, "uNormalMap");
+    locUseNormalMap_ = glGetUniformLocation(program_, "uUseNormalMap");
     locDiffuse_ = glGetUniformLocation(program_, "uDiffuse");
+    locCamPos_ = glGetUniformLocation(program_, "uCamPos");
     locLightDir_ = glGetUniformLocation(program_, "uLightDir");
+    locLightColor_ = glGetUniformLocation(program_, "uLightColor");
+    locLightIntensity_ = glGetUniformLocation(program_, "uLightIntensity");
+    locAmbientColor_ = glGetUniformLocation(program_, "uAmbientColor");
+    locAmbientIntensity_ = glGetUniformLocation(program_, "uAmbientIntensity");
+    locPBR_ = glGetUniformLocation(program_, "uPBR");
+    locMetallic_ = glGetUniformLocation(program_, "uMetallic");
+    locRoughness_ = glGetUniformLocation(program_, "uRoughness");
+    locEmissive_ = glGetUniformLocation(program_, "uEmissive");
+    locSpecularStrength_ = glGetUniformLocation(program_, "uSpecularStrength");
+    locBumpScale_ = glGetUniformLocation(program_, "uBumpScale");
+    locNormalViz_ = glGetUniformLocation(program_, "uNormalViz");
     return true;
 }
 
@@ -377,18 +497,42 @@ void ModelRenderer::build(GpuModel& out, const ParsedAsset& asset,
 
             // Texture: DNAEffect "DiffuseTexture" parameter -> texture asset.
             if (const Effect* eff = effectAt(part.effectIndex)) {
+                // Extract every material channel the original effect provides.
+                // Channels absent from the format keep MaterialParams defaults;
+                // we never invent a channel the asset does not carry.
+                bool gotDiffuseColor = false;
                 for (const EffectParameterBinding& b : eff->parameters) {
-                    if (b.name == "DiffuseTexture" && b.externalTexture) {
-                        gp.texture = loadTextureRef(*b.externalTexture);
-                        break;
-                    }
-                }
-                // Diffuse tint, if the effect sets one.
-                for (const EffectParameterBinding& b : eff->parameters) {
-                    if (b.name == "DiffuseColor" && b.vec4Value) {
+                    if (b.externalTexture) {
+                        if (b.name == "DiffuseTexture") {
+                            gp.texture = loadTextureRef(*b.externalTexture);
+                        } else if (b.name == "NormalTexture") {
+                            gp.normalMap = loadTextureRef(*b.externalTexture);
+                        }
+                        // "MaterialTexture" (SWAT_S_0) and "ReflectionTexture"
+                        // exist in some assets but their exact semantics are not
+                        // documented anywhere in the content; Reflection is out
+                        // of scope (no IBL) and MaterialTexture's channel layout
+                        // could not be verified, so neither is bound.
+                    } else if (b.name == "Metallic" && b.floatValue) {
+                        gp.mat.metallic = *b.floatValue;
+                    } else if (b.name == "specStr" && b.floatValue) {
+                        gp.mat.specularStrength = *b.floatValue;
+                    } else if (b.name == "specExp" && b.floatValue) {
+                        // Shininess -> roughness: standard Blinn-Phong
+                        // conversion roughness = sqrt(2 / (shininess + 2)).
+                        gp.mat.roughness = std::sqrt(2.0f / (*b.floatValue + 2.0f));
+                    } else if (b.name == "Bump" && b.floatValue) {
+                        gp.mat.bumpScale = *b.floatValue;
+                    } else if (b.name == "EmissiveColor" && b.vec4Value) {
+                        // Serialized as (rgb, intensity); every asset in the
+                        // content tree has w = 0, i.e. no emissive.
+                        gp.mat.emissive.x = b.vec4Value->x * b.vec4Value->w;
+                        gp.mat.emissive.y = b.vec4Value->y * b.vec4Value->w;
+                        gp.mat.emissive.z = b.vec4Value->z * b.vec4Value->w;
+                    } else if (b.name == "DiffuseColor" && b.vec4Value && !gotDiffuseColor) {
                         gp.diffuseColor = *b.vec4Value;
                         if (gp.diffuseColor.w == 0) gp.diffuseColor.w = 1;
-                        break;
+                        gotDiffuseColor = true;
                     }
                 }
             } else if (const BasicEffectMaterial* be = basicEffectAt(part.effectIndex)) {
@@ -400,6 +544,9 @@ void ModelRenderer::build(GpuModel& out, const ParsedAsset& asset,
                 gp.diffuseColor.y = be->diffuseColor.y;
                 gp.diffuseColor.z = be->diffuseColor.z;
                 gp.diffuseColor.w = be->alpha;
+                gp.mat.emissive = be->emissiveColor;
+                if (be->specularPower > 0.0f)
+                    gp.mat.roughness = std::sqrt(2.0f / (be->specularPower + 2.0f));
             } else if (const SkinnedEffectMaterial* se = skinnedEffectAt(part.effectIndex)) {
                 // Classic skinned characters: SkinnedEffect material. The
                 // three serialized colors are lighting state the game runtime
@@ -417,6 +564,8 @@ void ModelRenderer::build(GpuModel& out, const ParsedAsset& asset,
                 gp.diffuseColor.y = tint.y;
                 gp.diffuseColor.z = tint.z;
                 gp.diffuseColor.w = se->alpha;
+                if (se->specularPower > 0.0f)
+                    gp.mat.roughness = std::sqrt(2.0f / (se->specularPower + 2.0f));
             }
             // Mesh-level BasicEffect material as a fallback tint.
             if (mesh.material) {
@@ -547,14 +696,29 @@ void ModelRenderer::updateSkinned(GpuModel& model, const std::vector<Mat4>& skin
 }
 
 void ModelRenderer::draw(const GpuModel& model, const float mvp[16], bool wireframe,
-                         const std::vector<bool>& meshVisibility) {
+                         const std::vector<bool>& meshVisibility,
+                         const RenderSettings& settings) {
     if (!program_ || model.parts.empty()) return;
 
     glUseProgram(program_);
     glUniformMatrix4fv(locMVP_, 1, GL_FALSE, mvp);
-    glUniform3f(locLightDir_, 0.4f, 0.85f, 0.45f);
+    glUniform3f(locLightDir_, settings.lightDir.x, settings.lightDir.y, settings.lightDir.z);
+    glUniform3f(locLightColor_, settings.lightColor.x, settings.lightColor.y, settings.lightColor.z);
+    glUniform1f(locLightIntensity_, settings.lightIntensity);
+    glUniform3f(locCamPos_, settings.camPos.x, settings.camPos.y, settings.camPos.z);
+    glUniform3f(locAmbientColor_, settings.ambientColor.x, settings.ambientColor.y,
+                settings.ambientColor.z);
+    glUniform1f(locAmbientIntensity_, settings.ambientIntensity);
+    glUniform1i(locPBR_, settings.pbr ? 1 : 0);
+    glUniform1i(locNormalViz_, settings.normalMapViz ? 1 : 0);
+
+    // Sampler bindings: unit 0 = diffuse, unit 1 = normal map (set once).
     glActiveTexture(GL_TEXTURE0);
     glUniform1i(locTex_, 0);
+    glActiveTexture(GL_TEXTURE1);
+    glUniform1i(locNormalMap_, 1);
+    glActiveTexture(GL_TEXTURE0);
+
     if (wireframe) glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
 
     for (const GpuMeshPart& gp : model.parts) {
@@ -567,7 +731,20 @@ void ModelRenderer::draw(const GpuModel& model, const float mvp[16], bool wirefr
         glUniform1i(locUseVColor_, gp.useVertexColor ? 1 : 0);
         glUniform4f(locDiffuse_, gp.diffuseColor.x, gp.diffuseColor.y, gp.diffuseColor.z,
                     gp.diffuseColor.w);
+        // Normal map only participates in the PBR path.
+        bool useNormalMap = settings.pbr && !settings.normalMapViz && gp.normalMap != 0;
+        glUniform1i(locUseNormalMap_, useNormalMap ? 1 : 0);
+        if (gp.normalMap) {
+            glActiveTexture(GL_TEXTURE1);
+            glBindTexture(GL_TEXTURE_2D, gp.normalMap);
+            glActiveTexture(GL_TEXTURE0);
+        }
         if (gp.texture) glBindTexture(GL_TEXTURE_2D, gp.texture);
+        glUniform1f(locMetallic_, gp.mat.metallic);
+        glUniform1f(locRoughness_, gp.mat.roughness);
+        glUniform3f(locEmissive_, gp.mat.emissive.x, gp.mat.emissive.y, gp.mat.emissive.z);
+        glUniform1f(locSpecularStrength_, gp.mat.specularStrength);
+        glUniform1f(locBumpScale_, gp.mat.bumpScale);
         if (!gp.hasNormal && !gp.skinned) {
             // No normal attribute: disable and supply a constant up-facing
             // normal so lighting still works. (Skinned parts always emit a

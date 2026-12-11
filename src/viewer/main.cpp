@@ -7,6 +7,7 @@
 #include <GL/glcorearb.h>
 
 #include <imgui.h>
+#include <imgui_internal.h>  // DockBuilder API (docking layout)
 #include "backends/imgui_impl_glfw.h"
 #include "backends/imgui_impl_opengl3.h"
 #include <GLFW/glfw3.h>
@@ -300,7 +301,13 @@ void main() {
 // ---------------------------------------------------------------------------
 // UI panels
 // ---------------------------------------------------------------------------
+// Dock node IDs for the engine-style layout (valid from the first frame on).
+static ImGuiID gDockLeft = 0;     // Inspector
+static ImGuiID gDockRight = 0;    // Rendering / Animation / Display (tabs)
+static ImGuiID gDockBottom = 0;   // Asset Browser
+
 void drawBrowserPanel() {
+    if (gDockBottom) ImGui::SetNextWindowDockID(gDockBottom, ImGuiCond_Once);
     ImGui::Begin("Asset Browser");
 
     // Location field (fixed buffer; browseDir is the authoritative state)
@@ -377,7 +384,8 @@ void drawBrowserPanel() {
 }
 
 void drawStatsPanel() {
-    ImGui::Begin("Model Stats");
+    if (gDockLeft) ImGui::SetNextWindowDockID(gDockLeft, ImGuiCond_Once);
+    ImGui::Begin("Inspector");
     if (gState.assetPath.empty()) {
         ImGui::TextDisabled("No asset loaded. Double-click a .xnb file.");
         ImGui::End();
@@ -443,6 +451,7 @@ void drawStatsPanel() {
 }
 
 void drawOptionsPanel() {
+    if (gDockRight) ImGui::SetNextWindowDockID(gDockRight, ImGuiCond_Once);
     ImGui::Begin("Display");
     ImGui::Checkbox("Grid", &gState.showGrid);
     ImGui::Checkbox("Axes", &gState.showAxes);
@@ -456,6 +465,7 @@ void drawOptionsPanel() {
 
 void drawAnimationPanel() {
     if (!gState.animator.valid()) return;
+    if (gDockRight) ImGui::SetNextWindowDockID(gDockRight, ImGuiCond_Once);
     ImGui::Begin("Animation");
     if (!gState.animator.clips().empty()) {
         // Clip selector.
@@ -535,6 +545,7 @@ std::string textureBaseName(const std::string& key) {
 }
 
 void drawRenderingPanel() {
+    if (gDockRight) ImGui::SetNextWindowDockID(gDockRight, ImGuiCond_Once);
     ImGui::Begin("Rendering");
 
     // --- Shading mode ---
@@ -633,12 +644,48 @@ void drawRenderingPanel() {
     ImGui::End();
 }
 
+// Engine-style docked layout, built once on the first frame:
+//   - left:   Inspector (asset/model properties)
+//   - right:  Rendering, Animation, Display (tabbed; splittable by the user)
+//   - bottom: Asset Browser (project explorer, full width)
+//   - center: 3D viewport (passthrough node, nothing docked into it)
 void drawUI(const float mvp[16]) {
-    drawBrowserPanel();
-    drawStatsPanel();
-    drawOptionsPanel();
-    drawAnimationPanel();
-    drawRenderingPanel();
+    ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGuiID dockspace = ImGui::GetID("MainDockSpace");
+
+    static bool layoutBuilt = false;
+    if (!layoutBuilt) {
+        layoutBuilt = true;
+        ImGui::DockBuilderRemoveNode(dockspace);
+        ImGui::DockBuilderAddNode(dockspace,
+                                  ImGuiDockNodeFlags_DockSpace |
+                                      ImGuiDockNodeFlags_PassthruCentralNode);
+        ImGui::DockBuilderSetNodePos(dockspace, vp->WorkPos);
+        ImGui::DockBuilderSetNodeSize(dockspace, vp->WorkSize);
+
+        ImGuiID rest;
+        // Bottom strip first: the explorer spans the full width, then the
+        // remaining area splits into the inspector (left) and tool panels
+        // (right), leaving a passthrough central node for the viewport.
+        ImGui::DockBuilderSplitNode(dockspace, ImGuiDir_Down, 0.28f, &gDockBottom, &rest);
+        ImGuiID left, rest2;
+        ImGui::DockBuilderSplitNode(rest, ImGuiDir_Left, 0.20f, &left, &rest2);
+        ImGuiID right, center;
+        ImGui::DockBuilderSplitNode(rest2, ImGuiDir_Right, 0.26f, &right, &center);
+        (void)center;  // passthrough: the 3D viewport shows through
+        gDockLeft = left;
+        gDockRight = right;
+        ImGui::DockBuilderFinish(dockspace);
+    }
+    // Submit the dockspace over the whole viewport (the builder nodes above
+    // keep their geometry; the root node follows the viewport).
+    ImGui::DockSpaceOverViewport(dockspace, vp, ImGuiDockNodeFlags_PassthruCentralNode);
+
+    drawStatsPanel();       // Inspector  -> left
+    drawBrowserPanel();     // Explorer   -> bottom
+    drawOptionsPanel();     // Display    -> right
+    drawAnimationPanel();   // Animation  -> right
+    drawRenderingPanel();   // Rendering  -> right
 }
 
 // ---------------------------------------------------------------------------
@@ -781,7 +828,16 @@ int main(int argc, char** argv) {
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
+    io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
     ImGui::StyleColorsDark();
+    {
+        // Engine-like chrome: square windows, tight frames.
+        ImGuiStyle& st = ImGui::GetStyle();
+        st.WindowRounding = 0.0f;
+        st.FrameRounding = 2.0f;
+        st.WindowPadding = ImVec2(8, 8);
+        st.ItemSpacing = ImVec2(8, 5);
+    }
     ImGui_ImplGlfw_InitForOpenGL(win, true);
     ImGui_ImplOpenGL3_Init("#version 330");
 
@@ -930,7 +986,48 @@ int main(int argc, char** argv) {
         }
 
         // Screenshot mode: capture this frame (3D only, no UI) and exit.
+        // CMZ_UI_SHOT=1 additionally renders the ImGui layout into the shot.
+        // ImGui hides freshly created windows for one frame until they
+        // calculate their size, so with the UI we capture on the second frame.
         if (!shotPath.empty()) {
+            static int shotFrame = 0;
+            shotFrame++;
+            const bool wantUI = std::getenv("CMZ_UI_SHOT") != nullptr;
+            if (wantUI) {
+                drawUI(mvp);
+                if (shotFrame < 2) continue;  // let the windows size themselves
+            }
+            if (std::getenv("CMZ_UI_DEBUG")) {
+                ImGuiViewport* dvp = ImGui::GetMainViewport();
+                std::fprintf(stderr, "[ui-dbg] viewport %.0fx%.0f workpos=(%.0f,%.0f)\n",
+                             dvp->Size.x, dvp->Size.y, dvp->WorkPos.x, dvp->WorkPos.y);
+                struct { const char* name; ImGuiID id; } nodes[] = {
+                    {"left", gDockLeft}, {"right", gDockRight}, {"bottom", gDockBottom}};
+                for (auto& nd : nodes) {
+                    if (ImGuiDockNode* n = ImGui::DockBuilderGetNode(nd.id))
+                        std::fprintf(stderr,
+                                     "[ui-dbg] node %-6s pos=(%.0f,%.0f) size=(%.0f,%.0f)\n",
+                                     nd.name, n->Pos.x, n->Pos.y, n->Size.x, n->Size.y);
+                }
+                const char* names[] = {"Inspector", "Asset Browser", "Display",
+                                       "Animation", "Rendering"};
+                for (const char* n : names) {
+                    if (ImGuiWindow* w = ImGui::FindWindowByName(n))
+                        std::fprintf(stderr,
+                                     "[ui-dbg] %-13s pos=(%.0f,%.0f) size=(%.0f,%.0f) "
+                                     "docked=%u\n",
+                                     n, w->Pos.x, w->Pos.y, w->Size.x, w->Size.y,
+                                     w->DockId);
+                }
+            }
+            if (wantUI) {
+                ImGui::Render();
+                ImDrawData* dd = ImGui::GetDrawData();
+                if (std::getenv("CMZ_UI_DEBUG") && dd)
+                    std::fprintf(stderr, "[ui-dbg] drawdata lists=%d verts=%d\n",
+                                 dd->CmdLists.Size, dd->TotalVtxCount);
+                ImGui_ImplOpenGL3_RenderDrawData(dd);
+            }
             glFinish();
             std::vector<uint8_t> pixels(size_t(fbw) * size_t(fbh) * 4);
             glReadPixels(0, 0, fbw, fbh, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
